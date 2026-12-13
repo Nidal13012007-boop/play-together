@@ -495,7 +495,7 @@ function HomeScreen() {
 }
 
 /* ===== SECTION: rooms ===== */
-// إنشاء الغرف (2.1). الانضمام في 2.2.
+// إنشاء الغرف (2.1) والانضمام (2.2).
 const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const AVATARS = ['🦊', '🐼', '🦁', '🐸', '🐙', '🦉', '🐺', '🐯'];
 
@@ -514,7 +514,7 @@ async function createRoom({ nickname, avatar, name, maxPlayers, allowInvite }) {
     batch.set(room, {
       code, name, hostUid: uid, judgeUid: null, status: 'lobby', gameId: null, mode: null,
       gameSettings: {}, maxPlayers, isPrivate: true, allowInvite, chatEnabled: true,
-      currentMatchId: null, createdAt: fs.serverTimestamp(),
+      currentMatchId: null, memberCount: 1, createdAt: fs.serverTimestamp(),
     });
     batch.set(fs.doc(db, 'rooms', room.id, 'members', uid), {
       nickname, avatar, role: 'host', teamId: null, joinedAt: fs.serverTimestamp(),
@@ -584,29 +584,110 @@ function CreateRoom({ ready }) {
     <//>`;
 }
 
-// الغرفة لا يقرأها الآن إلا صاحبها.
+// تحميل الغرفة بالرمز مع عضوية المستخدم الحالي فيها.
+async function loadRoom(code) {
+  const { uid, db, fs } = await connectFirebase();
+  const entry = await fs.getDoc(fs.doc(db, 'roomCodes', code));
+  if (!entry.exists()) return { room: null };
+  const roomId = entry.data().roomId;
+  const [roomSnap, memberSnap] = await Promise.all([
+    fs.getDoc(fs.doc(db, 'rooms', roomId)),
+    fs.getDoc(fs.doc(db, 'rooms', roomId, 'members', uid)),
+  ]);
+  if (!roomSnap.exists()) return { room: null };
+  return { roomId, room: roomSnap.data(), member: memberSnap.exists() ? memberSnap.data() : null };
+}
+
+// سبب منع الانضمام (أو null إن كان مسموحاً).
+function joinBlockReason(room) {
+  if (room.status === 'closed') return 'هذه الغرفة مغلقة.';
+  if (room.status !== 'lobby') return 'بدأت المباراة في هذه الغرفة ولا يمكن الانضمام الآن.';
+  if ((room.memberCount || 1) >= room.maxPlayers) return 'الغرفة ممتلئة.';
+  return null;
+}
+
+// دفعة واحدة: وثيقة العضو وزيادة العدّاد. القواعد تمنع الغرفة الممتلئة أو غير المفتوحة.
+async function joinRoom({ roomId, nickname, avatar }) {
+  const { uid, db, fs } = await connectFirebase();
+  const batch = fs.writeBatch(db);
+  batch.set(fs.doc(db, 'rooms', roomId, 'members', uid), {
+    nickname, avatar, role: 'player', teamId: null, joinedAt: fs.serverTimestamp(),
+  });
+  batch.update(fs.doc(db, 'rooms', roomId), { memberCount: fs.increment(1) });
+  await withTimeout(batch.commit());
+}
+
+function JoinRoom({ roomId, room, onDone, onRejected }) {
+  const [form, setForm] = useState({ nickname: '', avatar: AVATARS[0] });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const set = (key, value) => { setForm((f) => ({ ...f, [key]: value })); setError(''); };
+  const submit = async (e) => {
+    e.preventDefault();
+    if (busy) return;
+    const nickname = form.nickname.trim();
+    if (!nickname) return setError('اكتب اسمك المستعار.');
+    setBusy(true);
+    try {
+      await joinRoom({ roomId, nickname, avatar: form.avatar });
+      onDone();
+    } catch (err) {
+      setBusy(false);
+      if (err && err.code === 'permission-denied') onRejected();
+      else setError(firebaseErrorText(err));
+    }
+  };
+  return html`
+    <form onSubmit=${submit} novalidate>
+      <p>غرفة <strong>${room.name}</strong> (${room.memberCount || 1}/${room.maxPlayers})</p>
+      <label class="field">اسمك المستعار
+        <input class="input input-text" maxlength="20" autocomplete="off" value=${form.nickname}
+          onInput=${(e) => set('nickname', e.target.value)} />
+      </label>
+      <fieldset class="group">
+        <legend>صورتك</legend>
+        <div class="picks">
+          ${AVATARS.map((a) => html`
+            <button key=${a} type="button" class="pick" aria-pressed=${String(form.avatar === a)}
+              onClick=${() => set('avatar', a)}>${a}</button>`)}
+        </div>
+      </fieldset>
+      ${error && html`<p class="error" role="alert">${error}</p>`}
+      <${Button} type="submit" block=${true} disabled=${busy}>${busy ? 'جارٍ الانضمام…' : 'انضمام'}<//>
+    </form>`;
+}
+
+// عضو: معلومات الغرفة (قائمة اللاعبين في 2.3). غير عضو: نموذج الانضمام أو سبب المنع.
 function RoomScreen({ code }) {
-  const [state, setState] = useState({ loading: true, room: null });
+  const [state, setState] = useState({ loading: true });
+  const [tick, setTick] = useState(0);
+  const [notice, setNotice] = useState('');
   useEffect(() => {
     let active = true;
-    setState({ loading: true, room: null });
-    withTimeout((async () => {
-      const { db, fs } = await connectFirebase();
-      const entry = await fs.getDoc(fs.doc(db, 'roomCodes', code));
-      return entry.exists() ? (await fs.getDoc(fs.doc(db, 'rooms', entry.data().roomId))).data() : null;
-    })()).then(
-      (room) => active && setState({ loading: false, room }),
-      () => active && setState({ loading: false, room: null }));
+    setState({ loading: true });
+    withTimeout(loadRoom(code)).then(
+      (data) => active && setState({ loading: false, ...data }),
+      (error) => active && setState({ loading: false, failed: firebaseErrorText(error) }));
     return () => { active = false; };
-  }, [code]);
-  const { loading, room } = state;
+  }, [code, tick]);
+  const refresh = () => setTick((n) => n + 1);
+  const { loading, failed, room, roomId, member } = state;
+  const reason = room && !member ? joinBlockReason(room) : null;
   return html`
     <${Screen} title=${room ? room.name : 'الغرفة'}>
       <${Card}>
         ${loading && html`<p>جارٍ التحميل…</p>`}
-        ${room && html`<p>رمز غرفتك:</p><strong class="code">${code}</strong>
-          <p class="muted">انضمام الأصدقاء لم يُفعَّل بعد.</p>`}
-        ${!loading && !room && html`<p>تعذّر فتح الغرفة ${code}. الانضمام لم يُفعَّل بعد.</p>`}
+        ${failed && html`<p class="error" role="alert">${failed}</p>`}
+        ${!loading && !failed && !room && html`<p>لا توجد غرفة بالرمز ${code}. تأكد من الرمز.</p>`}
+        ${room && member && html`
+          <p>رمز الغرفة:</p><strong class="code">${code}</strong>
+          <p>أنت ${member.role === 'host' ? 'صاحب الغرفة' : 'لاعب'} (${member.avatar} ${member.nickname}).</p>
+          <p class="muted">اللاعبون: ${room.memberCount || 1}/${room.maxPlayers}. قائمة اللاعبين تظهر في المرحلة القادمة.</p>`}
+        ${reason && html`<p class="error" role="alert">${reason}</p>`}
+        ${room && !member && !reason && html`
+          ${notice && html`<p class="error" role="alert">${notice}</p>`}
+          <${JoinRoom} roomId=${roomId} room=${room} onDone=${() => { setNotice(''); refresh(); }}
+            onRejected=${() => { setNotice('تعذّر الانضمام. ربما تغيّرت حالة الغرفة.'); refresh(); }} />`}
         <p><a href="#/">العودة للرئيسية</a></p>
       <//>
     <//>`;
