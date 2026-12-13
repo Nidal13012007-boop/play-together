@@ -1,0 +1,599 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<!--
+  PLAY TOGETHER — ملف واحد
+  المكتبات (نسخ ثابتة من jsDelivr):
+    preact 10.28.2
+    htm    3.1.1
+  Firebase JS SDK 13.4.0 (من gstatic.com)
+-->
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#171238">
+<title>PLAY TOGETHER</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Baloo+Bhaijaan+2:wght@700;800&family=Tajawal:wght@400;500;700&display=swap">
+<style>
+/* ===== SECTION: css-tokens ===== */
+:root {
+  color-scheme: dark;
+  --c-bg: #171238;
+  --c-surface: #231c4f;
+  --c-surface-2: #30276a;
+  --c-line: #43388a;
+  --c-text: #f6f4ff;
+  --c-muted: #b9b2e3;
+  --c-primary: #ffc53d;
+  --c-on-primary: #2a1b00;
+  --c-accent: #4fe3c1;
+  --c-danger: #ff6b81;
+  --c-on-danger: #33000a;
+  --font-body: "Tajawal", system-ui, "Segoe UI", Tahoma, sans-serif;
+  --font-head: "Baloo Bhaijaan 2", "Tajawal", system-ui, sans-serif;
+  --r-sm: 10px;
+  --r-md: 16px;
+  --r-lg: 24px;
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 24px;
+  --tap: 48px;
+}
+
+/* ===== SECTION: css-base ===== */
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  min-height: 100dvh;
+  background: var(--c-bg);
+  color: var(--c-text);
+  font-family: var(--font-body);
+  font-size: 1.0625rem;
+  line-height: 1.7;
+}
+h1, h2 { font-family: var(--font-head); line-height: 1.35; }
+a { color: var(--c-accent); }
+:focus-visible { outline: 3px solid var(--c-accent); outline-offset: 2px; }
+code { direction: ltr; unicode-bidi: isolate; overflow-wrap: anywhere; }
+
+/* ===== SECTION: css-layout ===== */
+.screen {
+  max-width: 480px;
+  margin: 0 auto;
+  padding: var(--sp-5) var(--sp-4) calc(var(--sp-5) + env(safe-area-inset-bottom));
+}
+.screen h1 { margin: 0 0 var(--sp-4); font-size: 1.8rem; color: var(--c-primary); }
+
+/* ===== SECTION: css-components ===== */
+.card {
+  background: var(--c-surface);
+  border: 1px solid var(--c-line);
+  border-radius: var(--r-md);
+  padding: var(--sp-4);
+  margin-bottom: var(--sp-3);
+}
+.card h2, .modal h2 { margin: 0 0 var(--sp-2); font-size: 1.25rem; }
+.card > :first-child { margin-top: 0; }
+.card > :last-child { margin-bottom: 0; }
+.card ol, .card ul, .modal ol { padding-inline-start: 22px; }
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--tap);
+  padding: var(--sp-2) var(--sp-5);
+  border: 2px solid transparent;
+  border-radius: var(--r-sm);
+  font: 700 1rem var(--font-body);
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.btn:active:not(:disabled) { transform: translateY(2px); }
+.btn:disabled { opacity: .5; cursor: default; }
+.btn-primary { background: var(--c-primary); color: var(--c-on-primary); }
+.btn-secondary { background: var(--c-surface-2); color: var(--c-text); border-color: var(--c-line); }
+.btn-danger { background: var(--c-danger); color: var(--c-on-danger); }
+.btn-block { display: flex; width: 100%; margin-top: var(--sp-3); }
+
+.avatar {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  border-radius: 50%;
+  line-height: 1;
+  color: var(--c-on-primary);
+  font-family: var(--font-head);
+}
+
+.modal {
+  width: min(440px, calc(100vw - 32px));
+  max-height: 85dvh;
+  overflow-y: auto;
+  padding: var(--sp-5) var(--sp-4) var(--sp-4);
+  background: var(--c-surface);
+  color: var(--c-text);
+  border: 1px solid var(--c-line);
+  border-radius: var(--r-lg);
+}
+.modal::backdrop { background: rgba(8, 5, 26, .75); }
+
+.toasts {
+  position: fixed;
+  inset-inline: var(--sp-4);
+  bottom: calc(var(--sp-4) + env(safe-area-inset-bottom));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-2);
+  pointer-events: none;
+}
+.toast {
+  max-width: 440px;
+  padding: var(--sp-3) var(--sp-4);
+  border-radius: var(--r-sm);
+  background: var(--c-text);
+  color: var(--c-bg);
+  font-weight: 700;
+}
+.toast-success { background: var(--c-accent); }
+.toast-error { background: var(--c-danger); color: var(--c-on-danger); }
+
+.field { display: block; font-weight: 700; }
+.input {
+  display: block;
+  width: 100%;
+  min-height: var(--tap);
+  margin-top: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--c-bg);
+  color: var(--c-text);
+  border: 2px solid var(--c-line);
+  border-radius: var(--r-sm);
+  font: 700 1.25rem var(--font-body);
+  text-align: center;
+  direction: ltr;
+}
+.error { margin: var(--sp-2) 0 0; color: var(--c-danger); }
+.muted { color: var(--c-muted); }
+
+/* ===== SECTION: css-home ===== */
+.hero { text-align: center; padding: var(--sp-3) 0 var(--sp-5); }
+.hero h1 { margin: var(--sp-2) 0 0; font-size: 2.2rem; direction: ltr; }
+.hero p { margin: 0; color: var(--c-muted); }
+.games { list-style: none; margin: 0; padding: 0 !important; }
+.game {
+  display: flex;
+  gap: var(--sp-3);
+  align-items: center;
+  padding: var(--sp-3);
+  margin-top: var(--sp-2);
+  background: var(--c-surface-2);
+  border-inline-start: 4px solid var(--c-accent);
+  border-radius: var(--r-sm);
+}
+.game-icon { font-size: 1.8rem; }
+.game p { margin: 0; color: var(--c-muted); }
+
+@media (prefers-reduced-motion: reduce) {
+  .btn:active:not(:disabled) { transform: none; }
+}
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "preact": "https://cdn.jsdelivr.net/npm/preact@10.28.2/dist/preact.module.js",
+    "preact/hooks": "https://cdn.jsdelivr.net/npm/preact@10.28.2/hooks/dist/hooks.module.js",
+    "htm": "https://cdn.jsdelivr.net/npm/htm@3.1.1/dist/htm.module.js"
+  }
+}
+</script>
+</head>
+<body>
+<div id="app"><main class="screen"><p id="boot">جارٍ التحميل…</p></main></div>
+<noscript><p class="screen">يحتاج الموقع إلى تفعيل JavaScript.</p></noscript>
+
+<script>
+/* ===== SECTION: boot-guard ===== */
+// إن لم يعمل التطبيق (مكتبة لم تُحمَّل أو متصفح قديم) نعرض رسالة بدل شاشة التحميل.
+setTimeout(function () {
+  var boot = document.getElementById('boot');
+  if (boot) boot.textContent = 'تعذّر تشغيل الموقع. تحقق من الإنترنت ثم أعد تحميل الصفحة، أو حدّث المتصفح.';
+}, 10000);
+</script>
+
+<script type="module">
+/* ===== SECTION: config ===== */
+// قيم تطبيق الويب من لوحة Firebase (ليست أسراراً؛ الحماية بالقواعد).
+const CONFIG = {
+  apiKey: '',
+  authDomain: '',
+  databaseURL: '',
+  projectId: '',
+  storageBucket: '',
+  messagingSenderId: '',
+  appId: '',
+};
+
+/* ===== SECTION: imports ===== */
+import { h, render } from 'preact';
+import { useState, useEffect, useRef } from 'preact/hooks';
+import htm from 'htm';
+
+const html = htm.bind(h);
+
+/* ===== SECTION: firebase ===== */
+const REQUIRED_CONFIG = ['apiKey', 'authDomain', 'databaseURL', 'projectId', 'appId'];
+const missingConfig = REQUIRED_CONFIG.filter((key) => !String(CONFIG[key] || '').trim());
+const FIREBASE_URL = 'https://www.gstatic.com/firebasejs/13.4.0';
+
+function withTimeout(promise, ms = 12000) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(Object.assign(new Error('timeout'), { code: 'timeout' })), ms)),
+  ]);
+}
+
+// اتصال واحد مشترك: تحميل المكتبة، التهيئة، ثم دخول مجهول.
+// يعيد { uid, db, rtdb, fs, rt } (fs و rt دوال Firestore و Realtime Database).
+let firebasePromise = null;
+function connectFirebase() {
+  if (!firebasePromise) {
+    firebasePromise = withTimeout((async () => {
+      const [appSdk, authSdk, fs, rt] = await Promise.all(
+        ['app', 'auth', 'firestore', 'database'].map((name) => import(`${FIREBASE_URL}/firebase-${name}.js`)));
+      const app = appSdk.getApps()[0] || appSdk.initializeApp(CONFIG);
+      const auth = authSdk.getAuth(app);
+      await auth.authStateReady();
+      const user = auth.currentUser || (await authSdk.signInAnonymously(auth)).user;
+      return { uid: user.uid, db: fs.getFirestore(app), rtdb: rt.getDatabase(app), fs, rt };
+    })(), 20000).catch((error) => {
+      firebasePromise = null;
+      throw error;
+    });
+  }
+  return firebasePromise;
+}
+
+function firebaseErrorText(error) {
+  const code = String((error && (error.code || error.message)) || '').toLowerCase();
+  if (code.includes('api-key')) return 'مفتاح apiKey غير صحيح.';
+  if (code.includes('operation-not-allowed') || code.includes('admin-restricted') || code.includes('configuration-not-found')) {
+    return 'الدخول المجهول (Anonymous) غير مفعّل في Authentication.';
+  }
+  if (code.includes('unauthorized-domain') || code.includes('referer')) return 'نطاق الموقع غير مسموح به في إعدادات Firebase.';
+  if (code.includes('permission') ) return 'القواعد ترفض الطلب. تأكد من لصقها ونشرها.';
+  if (code.includes('timeout') || code.includes('network') || code.includes('offline') || code.includes('unavailable')) {
+    return 'لا استجابة. تحقق من الإنترنت ومن إنشاء قاعدة البيانات ومن قيمها في CONFIG.';
+  }
+  return `خطأ: ${code || 'غير معروف'}`;
+}
+
+// status: off (الإعداد ناقص) | connecting | ready | error
+function useFirebase() {
+  const [state, setState] = useState({ status: missingConfig.length > 0 ? 'off' : 'connecting', error: '' });
+  useEffect(() => {
+    if (missingConfig.length > 0) return;
+    connectFirebase().then(
+      () => setState({ status: 'ready', error: '' }),
+      (error) => setState({ status: 'error', error: firebaseErrorText(error) }));
+  }, []);
+  return state;
+}
+
+// فحص حقيقي للخدمات الثلاث (قراءة فقط).
+const CHECKS = [
+  { id: 'auth', label: 'الدخول المجهول', run: () => connectFirebase() },
+  { id: 'firestore', label: 'Firestore وقواعده', run: async () => {
+    const { db, fs } = await connectFirebase();
+    await fs.getDocFromServer(fs.doc(db, 'roomCodes', 'CHECK0'));
+  } },
+  { id: 'rtdb', label: 'Realtime Database وقواعده', run: async () => {
+    const { rtdb, rt } = await connectFirebase();
+    await rt.get(rt.ref(rtdb, 'presence/check'));
+  } },
+];
+
+/* ===== SECTION: router ===== */
+function parseRoute(hash) {
+  const parts = hash.replace(/^#\/?/, '').split('/').filter(Boolean);
+  if (parts.length === 0) return { name: 'home' };
+  if (parts.length === 1 && parts[0] === 'setup') return { name: 'setup' };
+  if (parts[0] === 'room' && parts.length === 2 && /^[A-Za-z0-9]{4,8}$/.test(parts[1])) {
+    return { name: 'room', code: parts[1].toUpperCase() };
+  }
+  return { name: 'notFound' };
+}
+
+function useRoute() {
+  const [route, setRoute] = useState(() => parseRoute(location.hash));
+  useEffect(() => {
+    const onChange = () => {
+      setRoute(parseRoute(location.hash));
+      window.scrollTo(0, 0);
+    };
+    window.addEventListener('hashchange', onChange);
+    onChange();
+    return () => window.removeEventListener('hashchange', onChange);
+  }, []);
+  return route;
+}
+
+/* ===== SECTION: ui ===== */
+function Screen({ title, children }) {
+  return html`
+    <main class="screen">
+      <h1>${title}</h1>
+      ${children}
+    </main>`;
+}
+
+// variant: primary | secondary | danger
+function Button({ variant = 'primary', block = false, type = 'button', disabled = false, onClick, children }) {
+  return html`
+    <button type=${type} disabled=${disabled} onClick=${onClick}
+      class=${`btn btn-${variant}${block ? ' btn-block' : ''}`}>${children}</button>`;
+}
+
+function Card({ title, children }) {
+  return html`
+    <section class="card">
+      ${title && html`<h2>${title}</h2>`}
+      ${children}
+    </section>`;
+}
+
+// يعتمد على <dialog>: حصر التركيز وزر الرجوع/Escape من المتصفح.
+function Modal({ open, title, onClose, children }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    const dialog = ref.current;
+    if (open && !dialog.open) dialog.showModal();
+    if (!open && dialog.open) dialog.close();
+  }, [open]);
+  return html`
+    <dialog ref=${ref} class="modal" aria-label=${title} onClose=${onClose}
+      onClick=${(e) => { if (e.target === ref.current) ref.current.close(); }}>
+      <div>
+        <h2>${title}</h2>
+        ${children}
+        <${Button} variant="secondary" block=${true} onClick=${() => ref.current.close()}>إغلاق<//>
+      </div>
+    </dialog>`;
+}
+
+// emoji اختياري؛ من دونه يظهر أول حرف من الاسم. اللون يُشتق من الاسم.
+const AVATAR_COLORS = ['#ffc53d', '#4fe3c1', '#ff8fa3', '#9db4ff', '#c9f06b', '#ffa66b'];
+function Avatar({ name = '', emoji, size = 44 }) {
+  const chars = Array.from(name.trim());
+  const sum = chars.reduce((total, ch) => total + ch.codePointAt(0), 0);
+  const style = {
+    width: `${size}px`,
+    height: `${size}px`,
+    fontSize: `${Math.round(size * 0.5)}px`,
+    background: AVATAR_COLORS[sum % AVATAR_COLORS.length],
+  };
+  return html`
+    <span class="avatar" style=${style} role="img" aria-label=${name || 'لاعب'}>${emoji || chars[0] || '؟'}</span>`;
+}
+
+// type: info | success | error. تُستدعى من أي مكان.
+let toastListener = null;
+let toastId = 0;
+function toast(message, type = 'info') {
+  if (toastListener) toastListener({ id: ++toastId, message, type });
+}
+
+function ToastHost() {
+  const [items, setItems] = useState([]);
+  useEffect(() => {
+    toastListener = (item) => {
+      setItems((list) => [...list.slice(-2), item]);
+      setTimeout(() => setItems((list) => list.filter((t) => t.id !== item.id)), 3500);
+    };
+    return () => { toastListener = null; };
+  }, []);
+  return html`
+    <div class="toasts" role="status" aria-live="polite">
+      ${items.map((t) => html`<div key=${t.id} class=${`toast toast-${t.type}`}>${t.message}</div>`)}
+    </div>`;
+}
+
+/* ===== SECTION: home ===== */
+// يقبل الرمز وحده أو رابط الدعوة كاملاً.
+function extractRoomCode(input) {
+  const text = input.trim();
+  const fromLink = text.match(/#\/room\/([A-Za-z0-9]+)\/?$/);
+  const code = (fromLink ? fromLink[1] : text).toUpperCase();
+  return /^[A-Z0-9]{4,8}$/.test(code) ? code : null;
+}
+
+function Logo() {
+  return html`
+    <svg width="96" height="64" viewBox="0 0 96 64" aria-hidden="true">
+      <circle cx="34" cy="32" r="26" fill="#ffc53d" />
+      <circle cx="62" cy="32" r="26" fill="#4fe3c1" opacity="0.85" />
+      <path d="M41 20 L62 32 L41 44 Z" fill="#171238" />
+    </svg>`;
+}
+
+function JoinForm() {
+  const [value, setValue] = useState('');
+  const [error, setError] = useState('');
+  const submit = (e) => {
+    e.preventDefault();
+    const code = extractRoomCode(value);
+    if (code) location.hash = `#/room/${code}`;
+    else setError('اكتب رمز الغرفة (من 4 إلى 8 أحرف أو أرقام) أو الصق رابط الدعوة.');
+  };
+  return html`
+    <form onSubmit=${submit} novalidate>
+      <label class="field">رمز الغرفة أو رابط الدعوة
+        <input class="input" value=${value} autocomplete="off" autocapitalize="characters" spellcheck="false"
+          onInput=${(e) => { setValue(e.target.value); setError(''); }} />
+      </label>
+      ${error && html`<p class="error" role="alert">${error}</p>`}
+      <${Button} type="submit" variant="secondary" block=${true}>انضمام<//>
+    </form>`;
+}
+
+function GameList() {
+  const games = GAMES.filter((game) => !game.hidden);
+  if (games.length === 0) return html`<p class="muted">لا توجد ألعاب متاحة بعد.</p>`;
+  return html`
+    <ul class="games">
+      ${games.map((game) => html`
+        <li key=${game.id} class="game">
+          <span class="game-icon" aria-hidden="true">${game.icon}</span>
+          <div><strong>${game.name}</strong><p>${game.description}</p></div>
+        </li>`)}
+    </ul>`;
+}
+
+function HomeScreen() {
+  const firebase = useFirebase();
+  return html`
+    <main class="screen">
+      <header class="hero">
+        <${Logo} />
+        <h1>PLAY TOGETHER</h1>
+        <p>ألعاب جماعية مع أصدقائك، كلٌّ من هاتفه.</p>
+      </header>
+      ${missingConfig.length > 0 && html`
+        <${Card} title="الموقع قيد الإعداد">
+          <p>لم يُربط بـ Firebase بعد. <a href="#/setup">تفاصيل الإعداد</a></p>
+        <//>`}
+      ${firebase.status === 'error' && html`
+        <${Card} title="تعذّر الاتصال">
+          <p>${firebase.error} <a href="#/setup">فحص الاتصال</a></p>
+        <//>`}
+      <${Card} title="إنشاء غرفة">
+        <p class="muted">إنشاء الغرف لم يُفعَّل بعد.</p>
+        <${Button} block=${true} disabled=${true}>إنشاء غرفة (قريباً)<//>
+      <//>
+      <${Card} title="الانضمام إلى غرفة"><${JoinForm} /><//>
+      <${Card} title="الألعاب المتاحة"><${GameList} /><//>
+      <${Card} title="طريقة اللعب">
+        <ol>
+          <li>ينشئ أحدكم غرفة.</li>
+          <li>يشارك رمزها أو رابطها مع الأصدقاء.</li>
+          <li>يُعيَّن حكم، وتتوزعون على الفرق.</li>
+          <li>تبدأ اللعبة، والحكم يقبل الإجابات ويمنح النقاط.</li>
+        </ol>
+      <//>
+    </main>`;
+}
+
+/* ===== SECTION: rooms ===== */
+// إنشاء الغرف والانضمام: المرحلة 2.
+function RoomScreen({ code }) {
+  return html`
+    <${Screen} title="الغرفة">
+      <${Card}>
+        <p>رمز الغرفة: <code>${code}</code></p>
+        <p>الغرف غير متاحة بعد.</p>
+        <p><a href="#/">العودة للرئيسية</a></p>
+      <//>
+    <//>`;
+}
+
+/* ===== SECTION: lobby ===== */
+
+/* ===== SECTION: presence ===== */
+
+/* ===== SECTION: teams ===== */
+
+/* ===== SECTION: judge ===== */
+
+/* ===== SECTION: engine ===== */
+
+/* ===== SECTION: games-registry ===== */
+// كل لعبة تُضاف هنا بعد تعريفها في قسم GAME.
+const GAMES = [];
+
+/* ===== SECTION: chat ===== */
+
+/* ===== SECTION: results ===== */
+
+/* ===== SECTION: app ===== */
+function SetupScreen() {
+  const [helpOpen, setHelpOpen] = useState(false);
+  const copyKeys = async () => {
+    try {
+      await navigator.clipboard.writeText(missingConfig.join(', '));
+      toast('نُسخت أسماء القيم الناقصة', 'success');
+    } catch {
+      toast('تعذّر النسخ من هذا المتصفح', 'error');
+    }
+  };
+  return html`
+    <${Screen} title="الإعداد غير مكتمل">
+      <${Card}>
+        <p>الموقع يعمل، لكنه غير مربوط بـ Firebase بعد.</p>
+        <p>القيم الناقصة في قسم <code>CONFIG</code>:</p>
+        <ul>${missingConfig.map((key) => html`<li key=${key}><code>${key}</code></li>`)}</ul>
+        <${Button} variant="secondary" block=${true} onClick=${copyKeys}>نسخ أسماء القيم<//>
+        <p><a href="#/">العودة للرئيسية</a></p>
+      <//>
+      <${Button} block=${true} onClick=${() => setHelpOpen(true)}>خطوات الإعداد<//>
+      <${Modal} open=${helpOpen} title="خطوات الإعداد" onClose=${() => setHelpOpen(false)}>
+        <ol>
+          <li>أنشئ مشروع Firebase بالخطة المجانية (Spark).</li>
+          <li>أضف إليه تطبيق ويب وانسخ إعداداته.</li>
+          <li>أرسل الإعدادات في دردشة المشروع لتوضع في الملف.</li>
+          <li>ارفع <code>index.html</code> الجديد إلى GitHub.</li>
+        </ol>
+      <//>
+    <//>`;
+}
+
+function ConnectionScreen() {
+  const [results, setResults] = useState({});
+  useEffect(() => {
+    CHECKS.forEach((check) => {
+      const done = (text) => setResults((prev) => ({ ...prev, [check.id]: text }));
+      withTimeout(check.run()).then(() => done('✅ يعمل'), (error) => done(`❌ ${firebaseErrorText(error)}`));
+    });
+  }, []);
+  return html`
+    <${Screen} title="حالة الاتصال">
+      ${CHECKS.map((check) => html`
+        <${Card} key=${check.id} title=${check.label}>
+          <p>${results[check.id] || 'جارٍ الفحص…'}</p>
+        <//>`)}
+      <${Button} block=${true} onClick=${() => location.reload()}>إعادة الفحص<//>
+      <p><a href="#/">العودة للرئيسية</a></p>
+    <//>`;
+}
+
+function NotFoundScreen() {
+  return html`
+    <${Screen} title="الصفحة غير موجودة">
+      <${Card}><p><a href="#/">العودة للرئيسية</a></p><//>
+    <//>`;
+}
+
+function CurrentScreen() {
+  const route = useRoute();
+  if (route.name === 'home') return html`<${HomeScreen} />`;
+  if (missingConfig.length > 0 && (route.name === 'setup' || route.name === 'room')) return html`<${SetupScreen} />`;
+  if (route.name === 'setup') return html`<${ConnectionScreen} />`;
+  if (route.name === 'room') return html`<${RoomScreen} code=${route.code} />`;
+  return html`<${NotFoundScreen} />`;
+}
+
+function App() {
+  return html`<${CurrentScreen} /><${ToastHost} />`;
+}
+
+const root = document.getElementById('app');
+root.textContent = '';
+render(html`<${App} />`, root);
+</script>
+</body>
+</html>
