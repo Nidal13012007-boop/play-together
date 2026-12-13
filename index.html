@@ -188,6 +188,14 @@ code { direction: ltr; unicode-bidi: isolate; overflow-wrap: anywhere; }
 .game-icon { font-size: 1.8rem; }
 .game p { margin: 0; color: var(--c-muted); }
 
+/* ===== SECTION: css-lobby ===== */
+.players { list-style: none; margin: var(--sp-3) 0; padding: 0 !important; display: grid; gap: var(--sp-2); }
+.player { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-2) var(--sp-3); background: var(--c-surface-2); border-radius: var(--r-sm); }
+.player-name { flex: 1; font-weight: 700; }
+.badge { font-size: .8rem; padding: 2px var(--sp-2); border-radius: 999px; background: var(--c-bg); color: var(--c-muted); }
+.badge-host { color: var(--c-primary); }
+.actions { display: grid; gap: var(--sp-2); margin-top: var(--sp-3); }
+
 @media (prefers-reduced-motion: reduce) {
   .btn:active:not(:disabled) { transform: none; }
 }
@@ -595,7 +603,7 @@ async function loadRoom(code) {
     fs.getDoc(fs.doc(db, 'rooms', roomId, 'members', uid)),
   ]);
   if (!roomSnap.exists()) return { room: null };
-  return { roomId, room: roomSnap.data(), member: memberSnap.exists() ? memberSnap.data() : null };
+  return { uid, roomId, room: roomSnap.data(), member: memberSnap.exists() ? memberSnap.data() : null };
 }
 
 // سبب منع الانضمام (أو null إن كان مسموحاً).
@@ -671,7 +679,7 @@ function RoomScreen({ code }) {
     return () => { active = false; };
   }, [code, tick]);
   const refresh = () => setTick((n) => n + 1);
-  const { loading, failed, room, roomId, member } = state;
+  const { loading, failed, uid, room, roomId, member } = state;
   const reason = room && !member ? joinBlockReason(room) : null;
   return html`
     <${Screen} title=${room ? room.name : 'الغرفة'}>
@@ -679,10 +687,7 @@ function RoomScreen({ code }) {
         ${loading && html`<p>جارٍ التحميل…</p>`}
         ${failed && html`<p class="error" role="alert">${failed}</p>`}
         ${!loading && !failed && !room && html`<p>لا توجد غرفة بالرمز ${code}. تأكد من الرمز.</p>`}
-        ${room && member && html`
-          <p>رمز الغرفة:</p><strong class="code">${code}</strong>
-          <p>أنت ${member.role === 'host' ? 'صاحب الغرفة' : 'لاعب'} (${member.avatar} ${member.nickname}).</p>
-          <p class="muted">اللاعبون: ${room.memberCount || 1}/${room.maxPlayers}. قائمة اللاعبين تظهر في المرحلة القادمة.</p>`}
+        ${room && member && html`<${Lobby} roomId=${roomId} code=${code} uid=${uid} />`}
         ${reason && html`<p class="error" role="alert">${reason}</p>`}
         ${room && !member && !reason && html`
           ${notice && html`<p class="error" role="alert">${notice}</p>`}
@@ -694,6 +699,96 @@ function RoomScreen({ code }) {
 }
 
 /* ===== SECTION: lobby ===== */
+// شاشة الانتظار (2.3): مستمعان لكل غرفة (الغرفة + الأعضاء)، المغادرة، ونسخ الدعوة.
+async function leaveRoom(roomId) {
+  const { uid, db, fs } = await connectFirebase();
+  const batch = fs.writeBatch(db);
+  batch.delete(fs.doc(db, 'rooms', roomId, 'members', uid));
+  batch.update(fs.doc(db, 'rooms', roomId), { memberCount: fs.increment(-1) });
+  await withTimeout(batch.commit());
+}
+
+function inviteLink(code) {
+  return `${location.origin}${location.pathname}#/room/${code}`;
+}
+
+function PlayerRow({ player, isMe }) {
+  return html`
+    <li class="player">
+      <${Avatar} name=${player.nickname} emoji=${player.avatar} />
+      <span class="player-name">${player.nickname}${isMe ? ' (أنت)' : ''}</span>
+      <span class=${`badge${player.role === 'host' ? ' badge-host' : ''}`}>${player.role === 'host' ? 'صاحب الغرفة' : 'لاعب'}</span>
+    </li>`;
+}
+
+function Lobby({ roomId, code, uid }) {
+  const [room, setRoom] = useState(null);
+  const [members, setMembers] = useState(null);
+  const [error, setError] = useState('');
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const leavingRef = useRef(false);
+  useEffect(() => {
+    let active = true;
+    const unsubs = [];
+    const fail = (e) => { if (active && !leavingRef.current) setError(firebaseErrorText(e)); };
+    connectFirebase().then(({ db, fs }) => {
+      if (!active) return;
+      unsubs.push(fs.onSnapshot(fs.doc(db, 'rooms', roomId), (snap) => setRoom(snap.data()), fail));
+      unsubs.push(fs.onSnapshot(fs.collection(db, 'rooms', roomId, 'members'), (snap) => {
+        const list = snap.docs.map((d) => ({ uid: d.id, ...d.data() }));
+        const time = (p) => (p.joinedAt ? p.joinedAt.toMillis() : Infinity);
+        list.sort((a, b) => time(a) - time(b));
+        setMembers(list);
+      }, fail));
+    }, fail);
+    return () => { active = false; unsubs.forEach((u) => u()); };
+  }, [roomId]);
+
+  const me = members && members.find((p) => p.uid === uid);
+  const canInvite = room && (room.allowInvite || (me && me.role === 'host'));
+  const copyInvite = async () => {
+    try {
+      await navigator.clipboard.writeText(inviteLink(code));
+      toast('نُسخ رابط الدعوة', 'success');
+    } catch {
+      toast('تعذّر النسخ، انسخ الرابط يدوياً من الأعلى', 'error');
+    }
+  };
+  const leave = async () => {
+    if (busy) return;
+    setBusy(true);
+    leavingRef.current = true;
+    try {
+      await leaveRoom(roomId);
+      location.hash = '#/';
+      toast('غادرت الغرفة', 'success');
+    } catch (err) {
+      leavingRef.current = false;
+      setBusy(false);
+      setConfirmOpen(false);
+      toast(firebaseErrorText(err), 'error');
+    }
+  };
+
+  if (error) return html`<p class="error" role="alert">${error}</p>`;
+  if (!room || !members) return html`<p>جارٍ التحميل…</p>`;
+  return html`
+    <p>رمز الغرفة:</p>
+    <strong class="code">${code}</strong>
+    <h2>اللاعبون ${members.length}/${room.maxPlayers}</h2>
+    <ul class="players">
+      ${members.map((p) => html`<${PlayerRow} key=${p.uid} player=${p} isMe=${p.uid === uid} />`)}
+    </ul>
+    <div class="actions">
+      ${canInvite && html`<${Button} variant="secondary" block=${true} onClick=${copyInvite}>نسخ رابط الدعوة<//>`}
+      ${me && me.role !== 'host' && html`<${Button} variant="danger" block=${true} onClick=${() => setConfirmOpen(true)}>مغادرة الغرفة<//>`}
+    </div>
+    <${Modal} open=${confirmOpen} title="مغادرة الغرفة؟" onClose=${() => setConfirmOpen(false)}>
+      <p>يمكنك الرجوع بالرمز ما دامت الغرفة مفتوحة وفيها مكان.</p>
+      <${Button} variant="danger" block=${true} disabled=${busy} onClick=${leave}>${busy ? 'جارٍ المغادرة…' : 'نعم، غادر'}<//>
+    <//>`;
+}
 
 /* ===== SECTION: presence ===== */
 
