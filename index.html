@@ -195,6 +195,15 @@ code { direction: ltr; unicode-bidi: isolate; overflow-wrap: anywhere; }
 .badge { font-size: .8rem; padding: 2px var(--sp-2); border-radius: 999px; background: var(--c-bg); color: var(--c-muted); }
 .badge-host { color: var(--c-primary); }
 .actions { display: grid; gap: var(--sp-2); margin-top: var(--sp-3); }
+.player-info { flex: 1; min-width: 0; }
+.player-info small { display: block; }
+.player-info .on { color: var(--c-accent); }
+.badges { display: flex; flex-wrap: wrap; gap: var(--sp-1); }
+.btn-sm { min-height: 36px; padding: var(--sp-1) var(--sp-3); font-size: .9rem; }
+.team-card { margin-top: var(--sp-3); padding: var(--sp-3); background: var(--c-surface-2); border-inline-start: 4px solid var(--team, var(--c-accent)); border-radius: var(--r-sm); }
+.team-card h3 { margin: 0 0 var(--sp-2); font-size: 1rem; }
+.team-card ul { margin: 0; padding: 0 !important; list-style: none; }
+.team-card li { padding: 2px 0; }
 
 @media (prefers-reduced-motion: reduce) {
   .btn:active:not(:disabled) { transform: none; }
@@ -488,6 +497,7 @@ function HomeScreen() {
         <${Card} title="تعذّر الاتصال">
           <p>${firebase.error} <a href="#/setup">فحص الاتصال</a></p>
         <//>`}
+      <${ReturnToRoom} ready=${firebase.status === 'ready'} />
       <${CreateRoom} ready=${firebase.status === 'ready'} />
       <${Card} title="الانضمام إلى غرفة"><${JoinForm} /><//>
       <${Card} title="الألعاب المتاحة"><${GameList} /><//>
@@ -606,11 +616,16 @@ async function loadRoom(code) {
   return { uid, roomId, room: roomSnap.data(), member: memberSnap.exists() ? memberSnap.data() : null };
 }
 
+// عدد اللاعبين دون الحكم (memberCount يشمل الحكم إن عُيّن).
+function playerCount(room) {
+  return (room.memberCount || 1) - (room.judgeUid ? 1 : 0);
+}
+
 // سبب منع الانضمام (أو null إن كان مسموحاً).
 function joinBlockReason(room) {
   if (room.status === 'closed') return 'هذه الغرفة مغلقة.';
   if (room.status !== 'lobby') return 'بدأت المباراة في هذه الغرفة ولا يمكن الانضمام الآن.';
-  if ((room.memberCount || 1) >= room.maxPlayers) return 'الغرفة ممتلئة.';
+  if (playerCount(room) >= room.maxPlayers) return 'الغرفة ممتلئة.';
   return null;
 }
 
@@ -623,6 +638,7 @@ async function joinRoom({ roomId, nickname, avatar }) {
   });
   batch.update(fs.doc(db, 'rooms', roomId), { memberCount: fs.increment(1) });
   await withTimeout(batch.commit());
+  leftRooms.delete(roomId);
 }
 
 function JoinRoom({ roomId, room, onDone, onRejected }) {
@@ -647,7 +663,7 @@ function JoinRoom({ roomId, room, onDone, onRejected }) {
   };
   return html`
     <form onSubmit=${submit} novalidate>
-      <p>غرفة <strong>${room.name}</strong> (${room.memberCount || 1}/${room.maxPlayers})</p>
+      <p>غرفة <strong>${room.name}</strong> (${playerCount(room)}/${room.maxPlayers})</p>
       <label class="field">اسمك المستعار
         <input class="input input-text" maxlength="20" autocomplete="off" value=${form.nickname}
           onInput=${(e) => set('nickname', e.target.value)} />
@@ -699,12 +715,61 @@ function RoomScreen({ code }) {
 }
 
 /* ===== SECTION: lobby ===== */
-// شاشة الانتظار (2.3): مستمعان لكل غرفة (الغرفة + الأعضاء)، المغادرة، ونسخ الدعوة.
-async function leaveRoom(roomId) {
-  const { uid, db, fs } = await connectFirebase();
+// شاشة الغرفة قبل المباراة: اللاعبون، الحضور، إدارة صاحب الغرفة، الحكم، الفرق.
+// مستمعو Firestore لكل غرفة: الغرفة، الأعضاء، الفرق (+ الحضور من Realtime Database).
+const ROLE_LABELS = { host: 'صاحب الغرفة', judge: 'حكم', player: 'لاعب' };
+
+function roomRef(fs, db, roomId) { return fs.doc(db, 'rooms', roomId); }
+function memberRef(fs, db, roomId, uid) { return fs.doc(db, 'rooms', roomId, 'members', uid); }
+
+// لاعب يغادر (يُصفّر الحكم إن كان هو).
+async function leaveRoom(roomId, room, uid) {
+  const { db, fs } = await connectFirebase();
   const batch = fs.writeBatch(db);
-  batch.delete(fs.doc(db, 'rooms', roomId, 'members', uid));
-  batch.update(fs.doc(db, 'rooms', roomId), { memberCount: fs.increment(-1) });
+  const patch = { memberCount: fs.increment(-1) };
+  if (room.judgeUid === uid) patch.judgeUid = null;
+  batch.delete(memberRef(fs, db, roomId, uid));
+  batch.update(roomRef(fs, db, roomId), patch);
+  await withTimeout(batch.commit());
+}
+
+// صاحب الغرفة يغادر: تنتقل الإدارة لأقدم عضو آخر.
+async function leaveAsHost(roomId, room, members, uid) {
+  const { db, fs } = await connectFirebase();
+  const successor = members.filter((p) => p.uid !== uid)[0];
+  if (!successor) throw Object.assign(new Error('alone'), { code: 'alone' });
+  const batch = fs.writeBatch(db);
+  const patch = { hostUid: successor.uid, memberCount: fs.increment(-1) };
+  if (room.judgeUid === uid) patch.judgeUid = null;
+  batch.update(memberRef(fs, db, roomId, successor.uid), { role: 'host' });
+  batch.update(roomRef(fs, db, roomId), patch);
+  batch.delete(memberRef(fs, db, roomId, uid));
+  await withTimeout(batch.commit());
+}
+
+// صاحب الغرفة يزيل لاعباً.
+async function kickMember(roomId, room, target) {
+  const { db, fs } = await connectFirebase();
+  const batch = fs.writeBatch(db);
+  const patch = { memberCount: fs.increment(-1) };
+  if (room.judgeUid === target) patch.judgeUid = null;
+  batch.delete(memberRef(fs, db, roomId, target));
+  batch.update(roomRef(fs, db, roomId), patch);
+  await withTimeout(batch.commit());
+}
+
+async function closeRoom(roomId) {
+  const { db, fs } = await connectFirebase();
+  await withTimeout(fs.updateDoc(roomRef(fs, db, roomId), { status: 'closed' }));
+}
+
+// target = uid أو null (إلغاء الحكم). الحكم خارج الفرق دائماً.
+async function setJudge(roomId, members, target) {
+  const { db, fs } = await connectFirebase();
+  const batch = fs.writeBatch(db);
+  batch.update(roomRef(fs, db, roomId), { judgeUid: target });
+  const player = target && members.find((p) => p.uid === target);
+  if (player && player.teamId) batch.update(memberRef(fs, db, roomId, target), { teamId: null });
   await withTimeout(batch.commit());
 }
 
@@ -712,87 +777,377 @@ function inviteLink(code) {
   return `${location.origin}${location.pathname}#/room/${code}`;
 }
 
-function PlayerRow({ player, isMe }) {
+function PlayerRow({ player, isMe, isHost, isJudge, online, canManage, onManage }) {
+  const roles = [isHost && ROLE_LABELS.host, isJudge && ROLE_LABELS.judge].filter(Boolean);
+  if (roles.length === 0) roles.push(ROLE_LABELS.player);
   return html`
     <li class="player">
       <${Avatar} name=${player.nickname} emoji=${player.avatar} />
-      <span class="player-name">${player.nickname}${isMe ? ' (أنت)' : ''}</span>
-      <span class=${`badge${player.role === 'host' ? ' badge-host' : ''}`}>${player.role === 'host' ? 'صاحب الغرفة' : 'لاعب'}</span>
+      <div class="player-info">
+        <span class="player-name">${player.nickname}${isMe ? ' (أنت)' : ''}</span>
+        <small class=${online ? 'on' : 'muted'}>${online ? 'متصل' : 'غير متصل'}</small>
+      </div>
+      <span class="badges">${roles.map((r) => html`<span key=${r} class=${`badge${r === ROLE_LABELS.host ? ' badge-host' : ''}`}>${r}</span>`)}</span>
+      ${canManage && html`<button type="button" class="btn btn-secondary btn-sm" onClick=${onManage}>إدارة</button>`}
     </li>`;
 }
 
 function Lobby({ roomId, code, uid }) {
   const [room, setRoom] = useState(null);
   const [members, setMembers] = useState(null);
+  const [teams, setTeams] = useState([]);
+  const [gone, setGone] = useState(false);
   const [error, setError] = useState('');
-  const [confirmOpen, setConfirmOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [dialog, setDialog] = useState(null); // leave | close | teams
+  const [selected, setSelected] = useState(null);
+  const [manageError, setManageError] = useState('');
+  const [setup, setSetup] = useState({ mode: 'teams', count: 3 });
   const leavingRef = useRef(false);
+  const presence = usePresenceMap(roomId);
+  const closed = Boolean(room && room.status === 'closed');
+  useMyPresence(roomId, !gone && !closed);
+
+  useEffect(() => { rememberRoom(code); }, [code]);
+  useEffect(() => { if (closed) forgetRoom(); }, [closed]);
   useEffect(() => {
     let active = true;
     const unsubs = [];
-    const fail = (e) => { if (active && !leavingRef.current) setError(firebaseErrorText(e)); };
+    const fail = (e) => {
+      if (!active || leavingRef.current) return;
+      if (e && e.code === 'permission-denied') {
+        setGone(true);
+        forgetRoom();
+        clearMyPresence(roomId);
+      } else {
+        setError(firebaseErrorText(e));
+      }
+    };
     connectFirebase().then(({ db, fs }) => {
       if (!active) return;
       unsubs.push(fs.onSnapshot(fs.doc(db, 'rooms', roomId), (snap) => setRoom(snap.data()), fail));
       unsubs.push(fs.onSnapshot(fs.collection(db, 'rooms', roomId, 'members'), (snap) => {
         const list = snap.docs.map((d) => ({ uid: d.id, ...d.data() }));
         const time = (p) => (p.joinedAt ? p.joinedAt.toMillis() : Infinity);
-        list.sort((a, b) => time(a) - time(b));
+        list.sort((x, y) => time(x) - time(y));
         setMembers(list);
+      }, fail));
+      unsubs.push(fs.onSnapshot(fs.collection(db, 'rooms', roomId, 'teams'), (snap) => {
+        setTeams(snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort((x, y) => x.order - y.order));
       }, fail));
     }, fail);
     return () => { active = false; unsubs.forEach((u) => u()); };
   }, [roomId]);
 
-  const me = members && members.find((p) => p.uid === uid);
-  const canInvite = room && (room.allowInvite || (me && me.role === 'host'));
+  if (gone) {
+    return html`<p class="error" role="alert">لم تعد عضواً في هذه الغرفة (أُزلت منها أو تعذّر الوصول إليها).</p>`;
+  }
+  if (error) return html`<p class="error" role="alert">${error}</p>`;
+  if (!room || !members) return html`<p>جارٍ التحميل…</p>`;
+  if (closed) return html`<p class="error" role="alert">أُغلقت هذه الغرفة.</p>`;
+
+  const isHost = room.hostUid === uid;
+  const me = members.find((p) => p.uid === uid);
+  const sel = selected && members.find((p) => p.uid === selected);
+  const canInvite = room.allowInvite || isHost;
+  const canLeave = !isHost || members.length > 1;
+
+  // ينفّذ عملية: يُغلق النوافذ أولاً ثم يعرض النتيجة في toast.
+  const run = async (fn, okMessage) => {
+    if (busy) return;
+    setDialog(null);
+    setSelected(null);
+    setBusy(true);
+    try {
+      await fn();
+      if (okMessage) toast(okMessage, 'success');
+    } catch (err) {
+      toast(firebaseErrorText(err), 'error');
+    }
+    setBusy(false);
+  };
+
   const copyInvite = async () => {
     try {
       await navigator.clipboard.writeText(inviteLink(code));
       toast('نُسخ رابط الدعوة', 'success');
     } catch {
-      toast('تعذّر النسخ، انسخ الرابط يدوياً من الأعلى', 'error');
+      toast('تعذّر النسخ من هذا المتصفح', 'error');
     }
   };
-  const leave = async () => {
+  const doLeave = async () => {
     if (busy) return;
+    setDialog(null);
     setBusy(true);
     leavingRef.current = true;
     try {
-      await leaveRoom(roomId);
+      if (isHost) await leaveAsHost(roomId, room, members, uid);
+      else await leaveRoom(roomId, room, uid);
+      forgetRoom();
+      await clearMyPresence(roomId);
       location.hash = '#/';
       toast('غادرت الغرفة', 'success');
     } catch (err) {
       leavingRef.current = false;
       setBusy(false);
-      setConfirmOpen(false);
       toast(firebaseErrorText(err), 'error');
     }
   };
+  const doClose = () => run(async () => {
+    leavingRef.current = true;
+    try { await closeRoom(roomId); } catch (err) { leavingRef.current = false; throw err; }
+    leavingRef.current = false;
+  }, 'أُغلقت الغرفة');
+  const doKick = (p) => run(() => kickMember(roomId, room, p.uid), `أُزيل ${p.nickname}`);
+  const doJudge = (p, target) => run(() => setJudge(roomId, members, target), target ? `${p.nickname} هو الحكم` : 'أُلغي الحكم');
+  const doTeams = () => run(() => setupTeams({ roomId, teams, members, mode: setup.mode, count: Number(setup.count) }), 'أُنشئت الفرق');
+  const doRandom = () => run(() => randomAssign({ roomId, room, teams, members }), 'تم التوزيع العشوائي');
+  const doClearTeams = () => run(() => clearTeams({ roomId, teams, members }), 'حُذفت الفرق');
+  const moveTo = async (p, teamId) => {
+    setManageError('');
+    if (teamId && room.mode === 'duel' && members.some((m) => m.teamId === teamId && m.uid !== p.uid)) {
+      return setManageError('فريق 1 ضد 1 يتسع للاعب واحد فقط.');
+    }
+    try {
+      await moveToTeam(roomId, p.uid, teamId || null);
+    } catch (err) {
+      setManageError(firebaseErrorText(err));
+    }
+  };
 
-  if (error) return html`<p class="error" role="alert">${error}</p>`;
-  if (!room || !members) return html`<p>جارٍ التحميل…</p>`;
+  const players = members.length - (room.judgeUid ? 1 : 0);
+  const canUnsetJudge = members.length <= room.maxPlayers;
   return html`
     <p>رمز الغرفة:</p>
     <strong class="code">${code}</strong>
-    <h2>اللاعبون ${members.length}/${room.maxPlayers}</h2>
+    <h2>اللاعبون ${players}/${room.maxPlayers}</h2>
     <ul class="players">
-      ${members.map((p) => html`<${PlayerRow} key=${p.uid} player=${p} isMe=${p.uid === uid} />`)}
+      ${members.map((p) => html`
+        <${PlayerRow} key=${p.uid} player=${p} isMe=${p.uid === uid} isHost=${p.uid === room.hostUid}
+          isJudge=${p.uid === room.judgeUid} online=${Boolean(presence[p.uid] && presence[p.uid].connected)}
+          canManage=${isHost} onManage=${() => { setManageError(''); setSelected(p.uid); }} />`)}
     </ul>
+    ${teams.length > 0 && html`<${TeamsPanel} teams=${teams} members=${members} judgeUid=${room.judgeUid} />`}
     <div class="actions">
       ${canInvite && html`<${Button} variant="secondary" block=${true} onClick=${copyInvite}>نسخ رابط الدعوة<//>`}
-      ${me && me.role !== 'host' && html`<${Button} variant="danger" block=${true} onClick=${() => setConfirmOpen(true)}>مغادرة الغرفة<//>`}
+      ${isHost && html`<${Button} variant="secondary" block=${true} onClick=${() => setDialog('teams')}>${teams.length ? 'إعادة إعداد الفرق' : 'إعداد الفرق'}<//>`}
+      ${isHost && teams.length > 0 && html`<${Button} variant="secondary" block=${true} disabled=${busy} onClick=${doRandom}>توزيع عشوائي<//>`}
+      ${isHost && teams.length > 0 && html`<${Button} variant="secondary" block=${true} disabled=${busy} onClick=${doClearTeams}>حذف الفرق<//>`}
+      ${canLeave && html`<${Button} variant="danger" block=${true} onClick=${() => setDialog('leave')}>مغادرة الغرفة<//>`}
+      ${isHost && html`<${Button} variant="danger" block=${true} onClick=${() => setDialog('close')}>إنهاء الغرفة<//>`}
     </div>
-    <${Modal} open=${confirmOpen} title="مغادرة الغرفة؟" onClose=${() => setConfirmOpen(false)}>
-      <p>يمكنك الرجوع بالرمز ما دامت الغرفة مفتوحة وفيها مكان.</p>
-      <${Button} variant="danger" block=${true} disabled=${busy} onClick=${leave}>${busy ? 'جارٍ المغادرة…' : 'نعم، غادر'}<//>
+
+    <${Modal} open=${dialog === 'leave'} title="مغادرة الغرفة؟" onClose=${() => setDialog((d) => (d === 'leave' ? null : d))}>
+      <p>${isHost ? 'ستنتقل إدارة الغرفة تلقائياً إلى أقدم لاعب فيها.' : 'يمكنك الرجوع بالرمز ما دامت الغرفة مفتوحة وفيها مكان.'}</p>
+      <${Button} variant="danger" block=${true} disabled=${busy} onClick=${doLeave}>نعم، غادر<//>
+    <//>
+    <${Modal} open=${dialog === 'close'} title="إنهاء الغرفة؟" onClose=${() => setDialog((d) => (d === 'close' ? null : d))}>
+      <p>تُغلق الغرفة للجميع ولا يمكن الانضمام إليها بعد ذلك.</p>
+      <${Button} variant="danger" block=${true} disabled=${busy} onClick=${doClose}>نعم، أنهِ الغرفة<//>
+    <//>
+    <${Modal} open=${dialog === 'teams'} title="إعداد الفرق" onClose=${() => setDialog((d) => (d === 'teams' ? null : d))}>
+      <label class="field">النمط
+        <select class="input input-text" value=${setup.mode} onChange=${(e) => setSetup((v) => ({ ...v, mode: e.target.value }))}>
+          <option value="duel">1 ضد 1</option>
+          <option value="teams">فريقان</option>
+          <option value="multi">فرق متعددة</option>
+        </select>
+      </label>
+      ${setup.mode === 'multi' && html`
+        <label class="field">عدد الفرق
+          <select class="input input-text" value=${setup.count} onChange=${(e) => setSetup((v) => ({ ...v, count: e.target.value }))}>
+            ${[3, 4, 5, 6].map((n) => html`<option key=${n} value=${n}>${n}</option>`)}
+          </select>
+        </label>`}
+      <p class="muted">إعادة الإعداد تُفرغ الفرق الحالية. الحكم خارج الفرق دائماً.</p>
+      <${Button} block=${true} disabled=${busy} onClick=${doTeams}>إنشاء الفرق<//>
+    <//>
+    <${Modal} open=${Boolean(sel)} title=${sel ? sel.nickname : ''} onClose=${() => setSelected(null)}>
+      ${sel && html`
+        ${sel.uid === room.judgeUid
+          ? html`<${Button} variant="secondary" block=${true} disabled=${busy || !canUnsetJudge}
+              onClick=${() => doJudge(sel, null)}>إلغاء الحكم<//>
+            ${!canUnsetJudge && html`<p class="muted">لا يمكن إلغاء الحكم والغرفة ممتلئة باللاعبين.</p>`}`
+          : html`<${Button} variant="secondary" block=${true} disabled=${busy}
+              onClick=${() => doJudge(sel, sel.uid)}>تعيينه حكماً<//>`}
+        ${teams.length > 0 && sel.uid !== room.judgeUid && html`
+          <label class="field">الفريق
+            <select class="input input-text" value=${sel.teamId || ''} onChange=${(e) => moveTo(sel, e.target.value)}>
+              <option value="">بدون فريق</option>
+              ${teams.map((t) => html`<option key=${t.id} value=${t.id}>${t.name}</option>`)}
+            </select>
+          </label>`}
+        ${manageError && html`<p class="error" role="alert">${manageError}</p>`}
+        ${sel.uid !== uid && html`<${Button} variant="danger" block=${true} disabled=${busy} onClick=${() => doKick(sel)}>إزالة من الغرفة<//>`}`}
     <//>`;
 }
 
 /* ===== SECTION: presence ===== */
+// الحضور (2.4): Realtime Database. عقدة لكل لاعب: presence/{roomId}/{uid}، وonDisconnect تعلّمه غير متصل.
+const LAST_ROOM_KEY = 'pt-last-room';
+function rememberRoom(code) { try { localStorage.setItem(LAST_ROOM_KEY, code); } catch { /* تخزين غير متاح */ } }
+function forgetRoom() { try { localStorage.removeItem(LAST_ROOM_KEY); } catch { /* تخزين غير متاح */ } }
+function lastRoomCode() { try { return localStorage.getItem(LAST_ROOM_KEY); } catch { return null; } }
+
+// غرف غادرها المستخدم في هذه الجلسة: لا يُعاد تعليمه متصلاً بها.
+const leftRooms = new Set();
+
+function useMyPresence(roomId, enabled) {
+  useEffect(() => {
+    if (!enabled) return undefined;
+    let active = true;
+    let stop = null;
+    let api = null;
+    let myRef = null;
+    connectFirebase().then(({ uid, rtdb, rt }) => {
+      if (!active) return;
+      api = rt;
+      myRef = rt.ref(rtdb, `presence/${roomId}/${uid}`);
+      stop = rt.onValue(rt.ref(rtdb, '.info/connected'), (snap) => {
+        if (snap.val() !== true) return;
+        rt.onDisconnect(myRef).set({ connected: false, lastSeen: rt.serverTimestamp() })
+          .then(() => rt.set(myRef, { connected: true, lastSeen: rt.serverTimestamp() }))
+          .catch(() => {});
+      });
+    }).catch(() => {});
+    return () => {
+      active = false;
+      if (stop) stop();
+      if (api && myRef && !leftRooms.has(roomId)) {
+        api.set(myRef, { connected: false, lastSeen: api.serverTimestamp() }).catch(() => {});
+      }
+    };
+  }, [roomId, enabled]);
+}
+
+// يحذف حضور المستخدم عند المغادرة أو الإزالة.
+async function clearMyPresence(roomId) {
+  leftRooms.add(roomId);
+  try {
+    const { uid, rtdb, rt } = await connectFirebase();
+    const myRef = rt.ref(rtdb, `presence/${roomId}/${uid}`);
+    await rt.onDisconnect(myRef).cancel();
+    await rt.remove(myRef);
+  } catch { /* أفضل جهد */ }
+}
+
+function usePresenceMap(roomId) {
+  const [map, setMap] = useState({});
+  useEffect(() => {
+    let active = true;
+    let stop = null;
+    connectFirebase().then(({ rtdb, rt }) => {
+      if (!active) return;
+      stop = rt.onValue(rt.ref(rtdb, `presence/${roomId}`), (snap) => setMap(snap.val() || {}), () => {});
+    }).catch(() => {});
+    return () => { active = false; if (stop) stop(); };
+  }, [roomId]);
+  return map;
+}
+
+// بطاقة الرئيسية: العودة إلى غرفة كنت فيها (استعادة الجلسة بعد الانقطاع).
+function ReturnToRoom({ ready }) {
+  const [info, setInfo] = useState(null);
+  useEffect(() => {
+    const code = lastRoomCode();
+    if (!code || !ready) return undefined;
+    let active = true;
+    withTimeout(loadRoom(code)).then((data) => {
+      if (!active) return;
+      if (data.room && data.member && data.room.status !== 'closed') setInfo({ code, name: data.room.name });
+      else forgetRoom();
+    }, () => {});
+    return () => { active = false; };
+  }, [ready]);
+  if (!info) return null;
+  return html`
+    <${Card} title="غرفتك الحالية">
+      <p>${info.name} (${info.code})</p>
+      <${Button} block=${true} onClick=${() => { location.hash = `#/room/${info.code}`; }}>العودة إلى الغرفة<//>
+    <//>`;
+}
 
 /* ===== SECTION: teams ===== */
+// الفرق (3.2): وثائق rooms/{id}/teams. النمط في rooms.mode: duel | teams | multi.
+// الحد (لاعب واحد في 1 ضد 1) يُطبَّق في الواجهة فقط، والقواعد تكتفي بأن المضيف وحده يعدّل.
+const TEAM_COLORS = ['#ffc53d', '#4fe3c1', '#ff8fa3', '#9db4ff', '#c9f06b', '#ffa66b'];
+
+function randomInt(n) { return crypto.getRandomValues(new Uint32Array(1))[0] % n; }
+
+async function setupTeams({ roomId, teams, members, mode, count }) {
+  const { db, fs } = await connectFirebase();
+  const total = mode === 'multi' ? count : 2;
+  const batch = fs.writeBatch(db);
+  teams.forEach((t) => batch.delete(fs.doc(db, 'rooms', roomId, 'teams', t.id)));
+  members.filter((p) => p.teamId).forEach((p) => batch.update(memberRef(fs, db, roomId, p.uid), { teamId: null }));
+  for (let i = 0; i < total; i++) {
+    batch.set(fs.doc(fs.collection(db, 'rooms', roomId, 'teams')), {
+      name: `الفريق ${i + 1}`, color: TEAM_COLORS[i % TEAM_COLORS.length], order: i + 1,
+    });
+  }
+  batch.update(roomRef(fs, db, roomId), { mode });
+  await withTimeout(batch.commit());
+}
+
+async function clearTeams({ roomId, teams, members }) {
+  const { db, fs } = await connectFirebase();
+  const batch = fs.writeBatch(db);
+  teams.forEach((t) => batch.delete(fs.doc(db, 'rooms', roomId, 'teams', t.id)));
+  members.filter((p) => p.teamId).forEach((p) => batch.update(memberRef(fs, db, roomId, p.uid), { teamId: null }));
+  batch.update(roomRef(fs, db, roomId), { mode: null });
+  await withTimeout(batch.commit());
+}
+
+// توزيع دوري بعد خلط اللاعبين (دون الحكم). في 1 ضد 1 يُؤخذ لاعب لكل فريق والباقي بلا فريق.
+async function randomAssign({ roomId, room, teams, members }) {
+  const { db, fs } = await connectFirebase();
+  const pool = members.filter((p) => p.uid !== room.judgeUid);
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    [pool[i], pool[j]] = [pool[j], pool[i]];
+  }
+  const cap = room.mode === 'duel' ? 1 : Infinity;
+  const counts = teams.map(() => 0);
+  const batch = fs.writeBatch(db);
+  let next = 0;
+  pool.forEach((p) => {
+    let teamId = null;
+    for (let tries = 0; tries < teams.length; tries++) {
+      const idx = (next + tries) % teams.length;
+      if (counts[idx] < cap) {
+        teamId = teams[idx].id;
+        counts[idx] += 1;
+        next = idx + 1;
+        break;
+      }
+    }
+    if ((p.teamId || null) !== teamId) batch.update(memberRef(fs, db, roomId, p.uid), { teamId });
+  });
+  await withTimeout(batch.commit());
+}
+
+async function moveToTeam(roomId, uid, teamId) {
+  const { db, fs } = await connectFirebase();
+  await withTimeout(fs.updateDoc(memberRef(fs, db, roomId, uid), { teamId }));
+}
+
+function TeamsPanel({ teams, members, judgeUid }) {
+  const free = members.filter((p) => !p.teamId && p.uid !== judgeUid);
+  return html`
+    <h2>الفرق</h2>
+    ${teams.map((t) => html`
+      <div key=${t.id} class="team-card" style=${{ '--team': t.color }}>
+        <h3>${t.name}</h3>
+        <ul>
+          ${members.filter((p) => p.teamId === t.id).map((p) => html`<li key=${p.uid}>${p.avatar} ${p.nickname}</li>`)}
+        </ul>
+      </div>`)}
+    ${free.length > 0 && html`
+      <div class="team-card">
+        <h3>بلا فريق</h3>
+        <ul>${free.map((p) => html`<li key=${p.uid}>${p.avatar} ${p.nickname}</li>`)}</ul>
+      </div>`}`;
+}
 
 /* ===== SECTION: judge ===== */
 
