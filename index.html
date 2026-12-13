@@ -161,6 +161,14 @@ code { direction: ltr; unicode-bidi: isolate; overflow-wrap: anywhere; }
 }
 .error { margin: var(--sp-2) 0 0; color: var(--c-danger); }
 .muted { color: var(--c-muted); }
+.input-text { direction: rtl; text-align: start; font-size: 1rem; }
+.field + .field, .group { margin-top: var(--sp-3); }
+.group { border: 0; padding: 0; margin-inline: 0; font-weight: 700; }
+.picks { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-top: var(--sp-2); }
+.pick { width: var(--tap); height: var(--tap); font-size: 1.4rem; background: var(--c-bg); border: 2px solid var(--c-line); border-radius: 50%; cursor: pointer; }
+.pick[aria-pressed="true"] { border-color: var(--c-primary); background: var(--c-surface-2); }
+.check { display: flex; align-items: center; gap: var(--sp-2); min-height: var(--tap); margin-top: var(--sp-3); }
+.code { display: block; direction: ltr; text-align: center; font: 700 2.5rem var(--font-head); letter-spacing: .2em; color: var(--c-primary); user-select: all; }
 
 /* ===== SECTION: css-home ===== */
 .hero { text-align: center; padding: var(--sp-3) 0 var(--sp-5); }
@@ -472,10 +480,7 @@ function HomeScreen() {
         <${Card} title="تعذّر الاتصال">
           <p>${firebase.error} <a href="#/setup">فحص الاتصال</a></p>
         <//>`}
-      <${Card} title="إنشاء غرفة">
-        <p class="muted">إنشاء الغرف لم يُفعَّل بعد.</p>
-        <${Button} block=${true} disabled=${true}>إنشاء غرفة (قريباً)<//>
-      <//>
+      <${CreateRoom} ready=${firebase.status === 'ready'} />
       <${Card} title="الانضمام إلى غرفة"><${JoinForm} /><//>
       <${Card} title="الألعاب المتاحة"><${GameList} /><//>
       <${Card} title="طريقة اللعب">
@@ -490,13 +495,118 @@ function HomeScreen() {
 }
 
 /* ===== SECTION: rooms ===== */
-// إنشاء الغرف والانضمام: المرحلة 2.
-function RoomScreen({ code }) {
+// إنشاء الغرف (2.1). الانضمام في 2.2.
+const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+const AVATARS = ['🦊', '🐼', '🦁', '🐸', '🐙', '🦉', '🐺', '🐯'];
+
+function randomCode() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(6)), (n) => CODE_CHARS[n % CODE_CHARS.length]).join('');
+}
+
+// دفعة واحدة: الرمز والغرفة والمضيف. القواعد ترفض رمزاً مستعملاً فنجرب غيره.
+async function createRoom({ nickname, avatar, name, maxPlayers, allowInvite }) {
+  const { uid, db, fs } = await connectFirebase();
+  for (let attempt = 1; ; attempt++) {
+    const code = randomCode();
+    const room = fs.doc(fs.collection(db, 'rooms'));
+    const batch = fs.writeBatch(db);
+    batch.set(fs.doc(db, 'roomCodes', code), { roomId: room.id });
+    batch.set(room, {
+      code, name, hostUid: uid, judgeUid: null, status: 'lobby', gameId: null, mode: null,
+      gameSettings: {}, maxPlayers, isPrivate: true, allowInvite, chatEnabled: true,
+      currentMatchId: null, createdAt: fs.serverTimestamp(),
+    });
+    batch.set(fs.doc(db, 'rooms', room.id, 'members', uid), {
+      nickname, avatar, role: 'host', teamId: null, joinedAt: fs.serverTimestamp(),
+    });
+    try {
+      await withTimeout(batch.commit());
+      return code;
+    } catch (error) {
+      if (error.code !== 'permission-denied' || attempt >= 3) throw error;
+    }
+  }
+}
+
+function CreateRoom({ ready }) {
+  const [open, setOpen] = useState(false);
+  const [form, setForm] = useState({ nickname: '', avatar: AVATARS[0], name: '', maxPlayers: 8, allowInvite: true });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const set = (key, value) => { setForm((f) => ({ ...f, [key]: value })); setError(''); };
+  const submit = async (e) => {
+    e.preventDefault();
+    if (busy) return;
+    const data = { ...form, nickname: form.nickname.trim(), name: form.name.trim() };
+    if (!data.nickname || !data.name) return setError('اكتب اسمك المستعار واسم الغرفة.');
+    setBusy(true);
+    try {
+      location.hash = `#/room/${await createRoom(data)}`;
+    } catch (err) {
+      setError(firebaseErrorText(err));
+      setBusy(false);
+    }
+  };
+  const text = (key, label, max) => html`
+    <label class="field">${label}
+      <input class="input input-text" maxlength=${max} autocomplete="off" value=${form[key]}
+        onInput=${(e) => set(key, e.target.value)} />
+    </label>`;
   return html`
-    <${Screen} title="الغرفة">
+    <${Card} title="إنشاء غرفة">
+      <${Button} block=${true} disabled=${!ready} onClick=${() => setOpen(true)}>إنشاء غرفة<//>
+    <//>
+    <${Modal} open=${open} title="غرفة جديدة" onClose=${() => setOpen(false)}>
+      <form onSubmit=${submit} novalidate>
+        ${text('nickname', 'اسمك المستعار', 20)}
+        <fieldset class="group">
+          <legend>صورتك</legend>
+          <div class="picks">
+            ${AVATARS.map((a) => html`
+              <button key=${a} type="button" class="pick" aria-pressed=${String(form.avatar === a)}
+                onClick=${() => set('avatar', a)}>${a}</button>`)}
+          </div>
+        </fieldset>
+        ${text('name', 'اسم الغرفة', 30)}
+        <label class="field">عدد اللاعبين (دون الحكم)
+          <select class="input input-text" value=${form.maxPlayers} onChange=${(e) => set('maxPlayers', Number(e.target.value))}>
+            ${Array.from({ length: 19 }, (_, i) => i + 2).map((n) => html`<option key=${n} value=${n}>${n}</option>`)}
+          </select>
+        </label>
+        <label class="check">
+          <input type="checkbox" checked=${form.allowInvite} onChange=${(e) => set('allowInvite', e.target.checked)} />
+          السماح بدعوة الأصدقاء
+        </label>
+        <p class="muted">الغرفة خاصة: الدخول بالرمز أو الرابط فقط.</p>
+        ${error && html`<p class="error" role="alert">${error}</p>`}
+        <${Button} type="submit" block=${true} disabled=${busy}>${busy ? 'جارٍ الإنشاء…' : 'إنشاء الغرفة'}<//>
+      </form>
+    <//>`;
+}
+
+// الغرفة لا يقرأها الآن إلا صاحبها.
+function RoomScreen({ code }) {
+  const [state, setState] = useState({ loading: true, room: null });
+  useEffect(() => {
+    let active = true;
+    setState({ loading: true, room: null });
+    withTimeout((async () => {
+      const { db, fs } = await connectFirebase();
+      const entry = await fs.getDoc(fs.doc(db, 'roomCodes', code));
+      return entry.exists() ? (await fs.getDoc(fs.doc(db, 'rooms', entry.data().roomId))).data() : null;
+    })()).then(
+      (room) => active && setState({ loading: false, room }),
+      () => active && setState({ loading: false, room: null }));
+    return () => { active = false; };
+  }, [code]);
+  const { loading, room } = state;
+  return html`
+    <${Screen} title=${room ? room.name : 'الغرفة'}>
       <${Card}>
-        <p>رمز الغرفة: <code>${code}</code></p>
-        <p>الغرف غير متاحة بعد.</p>
+        ${loading && html`<p>جارٍ التحميل…</p>`}
+        ${room && html`<p>رمز غرفتك:</p><strong class="code">${code}</strong>
+          <p class="muted">انضمام الأصدقاء لم يُفعَّل بعد.</p>`}
+        ${!loading && !room && html`<p>تعذّر فتح الغرفة ${code}. الانضمام لم يُفعَّل بعد.</p>`}
         <p><a href="#/">العودة للرئيسية</a></p>
       <//>
     <//>`;
