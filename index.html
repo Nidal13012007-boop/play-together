@@ -1176,6 +1176,13 @@ function reduceMatch(state, { type, payload = {} }) {
   return null;
 }
 
+// التراجع لا يحذف شيئاً: الحالة = إعادة تشغيل الأحداث التي لم يُتراجع عنها.
+function liveEvents(events) {
+  const undone = new Set(events.filter((e) => e.type === 'undo').map((e) => e.payload.targetSeq));
+  return events.filter((e) => e.type !== 'undo' && !undone.has(e.seq));
+}
+const replayMatch = (events) => liveEvents(events).reduce((s, e) => reduceMatch(s, e) || s, INITIAL_MATCH);
+
 async function startMatch(roomId) {
   const { db, fs } = await connectFirebase();
   const matchRef = fs.doc(fs.collection(db, 'rooms', roomId, 'matches'));
@@ -1189,9 +1196,21 @@ async function sendEvent({ roomId, matchId, uid, actionId, type, payload = {} })
   const { db, fs } = await connectFirebase();
   const matchRef = fs.doc(db, 'rooms', roomId, 'matches', matchId);
   const eventRef = fs.doc(db, 'rooms', roomId, 'matches', matchId, 'events', actionId);
+  let history = [];
+  if (type === 'undo') {
+    const snap = await withTimeout(fs.getDocs(fs.collection(db, 'rooms', roomId, 'matches', matchId, 'events')));
+    history = snap.docs.map((d) => d.data()).sort((x, y) => x.seq - y.seq);
+  }
   await withTimeout(fs.runTransaction(db, async (tx) => {
     const match = (await tx.get(matchRef)).data();
-    const state = reduceMatch(match.state, { type, payload });
+    let state;
+    if (type === 'undo') {
+      const last = liveEvents(history).pop();
+      if (last && history.length === match.seq) {
+        payload = { targetSeq: last.seq };
+        state = replayMatch([...history, { type, payload }]);
+      }
+    } else state = reduceMatch(match.state, { type, payload });
     if (!state) throw Object.assign(new Error('الإجراء غير متاح الآن'), { code: 'stale' });
     const seq = match.seq + 1;
     // معرّف الحدث = actionId: القواعد تمنع تعديل حدث موجود، فلا يُنفَّذ مرتين.
@@ -1203,6 +1222,64 @@ async function sendEvent({ roomId, matchId, uid, actionId, type, payload = {} })
     }
     tx.update(matchRef, patch);
   }));
+}
+
+// إجابة واحدة لكل لاعب في الجولة، مخفية عن غيره حتى يُظهرها الحكم.
+function Answers({ roomId, matchId, uid, round, open, isJudge, members }) {
+  const [own, setOwn] = useState([]);
+  const [shown, setShown] = useState([]);
+  const [text, setText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const path = ['rooms', roomId, 'matches', matchId, 'submissions'];
+
+  useEffect(() => {
+    setOwn([]); setShown([]); setText('');
+    let active = true;
+    const unsubs = [];
+    const fail = (e) => toast(firebaseErrorText(e), 'error');
+    connectFirebase().then(({ db, fs }) => {
+      if (!active) return;
+      const listen = (set, ...filters) => unsubs.push(fs.onSnapshot(
+        fs.query(fs.collection(db, ...path), fs.where('round', '==', round), ...filters),
+        (snap) => set(snap.docs.map((d) => ({ id: d.id, ...d.data() }))), fail));
+      if (isJudge) listen(setOwn);
+      else {
+        listen(setOwn, fs.where('byUid', '==', uid));
+        listen(setShown, fs.where('revealed', '==', true));
+      }
+    });
+    return () => { active = false; unsubs.forEach((u) => u()); };
+  }, [matchId, round, isJudge, uid]);
+
+  const write = async (fn) => {
+    setBusy(true);
+    try {
+      const { db, fs } = await connectFirebase();
+      await withTimeout(fn(fs, db));
+    } catch (err) { toast(firebaseErrorText(err), 'error'); }
+    setBusy(false);
+  };
+  const send = () => write((fs, db) => fs.setDoc(fs.doc(db, ...path, `${round}_${uid}`),
+    { round, byUid: uid, answer: text.trim(), revealed: false, createdAt: fs.serverTimestamp() }));
+  const reveal = (id) => write((fs, db) => fs.updateDoc(fs.doc(db, ...path, id), { revealed: true }));
+  const name = (id) => (members.find((p) => p.uid === id) || { nickname: 'لاعب' }).nickname;
+  const list = isJudge ? own : [...own, ...shown.filter((a) => a.byUid !== uid)];
+
+  return html`
+    <h3>الإجابات</h3>
+    ${!isJudge && own.length === 0 && open && html`
+      <label class="field">إجابتك
+        <input class="input input-text" maxlength="200" value=${text} onInput=${(e) => setText(e.target.value)} />
+      </label>
+      <${Button} block=${true} disabled=${busy || !text.trim()} onClick=${send}>إرسال الإجابة<//>`}
+    ${list.length === 0 && html`<p class="muted">لا توجد إجابات في هذه الجولة بعد.</p>`}
+    <ul class="scores">
+      ${list.map((a) => html`
+        <li key=${a.id}>
+          <span>${name(a.byUid)}: ${a.answer}</span>
+          ${isJudge && !a.revealed && html`<button type="button" class="btn btn-secondary btn-sm" disabled=${busy} onClick=${() => reveal(a.id)}>إظهار للجميع</button>`}
+        </li>`)}
+    </ul>`;
 }
 
 function MatchArea({ roomId, room, members, teams, uid }) {
@@ -1263,8 +1340,11 @@ function MatchArea({ roomId, room, members, teams, uid }) {
         ${playing && isJudge && html`<div class="judge-row">
           ${state.roundOpen ? btn('إنهاء الجولة', () => act('end_round'), paused) : btn('التالي', () => act('next'), paused, 'primary')}
           ${paused ? btn('استئناف', () => act('resume'), false, 'primary') : btn('إيقاف مؤقت', () => act('pause'))}
+          ${btn('تراجع', () => act('undo'), match.seq === 0)}
           ${btn('إنهاء المباراة', () => setConfirmEnd(true), false, 'danger')}
         </div>`}
+        ${playing && html`<${Answers} roomId=${roomId} matchId=${matchId} uid=${uid} round=${state.round}
+          open=${state.roundOpen && !paused} isJudge=${isJudge} members=${members} />`}
       </section>`}
     ${!playing && isJudge && html`<${Button} block=${true} disabled=${busy || targets.length === 0} onClick=${() => run(() => startMatch(roomId))}>بدء المباراة<//>`}
     <${Modal} open=${confirmEnd && playing} title="إنهاء المباراة؟" onClose=${() => setConfirmEnd(false)}>
@@ -1277,6 +1357,18 @@ function MatchArea({ roomId, room, members, teams, uid }) {
 /* ===== SECTION: games-registry ===== */
 // كل لعبة تُضاف هنا بعد تعريفها في قسم GAME.
 const GAMES = [];
+const ANSWER_VISIBILITY = ['hidden_until_judged', 'visible_to_all', 'visible_after_round'];
+
+// عقد اللعبة (PROJECT.md القسم 4): لعبة ناقصة أو مكررة تُرفض ولا تظهر.
+function registerGame(game) {
+  const ok = game && game.id && game.name && Array.isArray(game.modes) && game.modes.length > 0
+    && ANSWER_VISIBILITY.includes(game.answerVisibility)
+    && ['initialState', 'reduce', 'PlayerView', 'JudgeView', 'scoring'].every((k) => typeof game[k] === 'function')
+    && !GAMES.some((g) => g.id === game.id);
+  if (ok) GAMES.push(game);
+  else console.error('registerGame: لعبة غير صالحة', game && game.id);
+  return Boolean(ok);
+}
 
 /* ===== SECTION: chat ===== */
 
