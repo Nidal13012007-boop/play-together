@@ -204,6 +204,11 @@ code { direction: ltr; unicode-bidi: isolate; overflow-wrap: anywhere; }
 .team-card h3 { margin: 0 0 var(--sp-2); font-size: 1rem; }
 .team-card ul { margin: 0; padding: 0 !important; list-style: none; }
 .team-card li { padding: 2px 0; }
+.scores { list-style: none; padding: 0 !important; display: grid; gap: var(--sp-2); }
+.scores li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--sp-2); padding: var(--sp-3); background: var(--c-surface-2); border-radius: var(--r-sm); }
+.scores strong { font-size: 1.4rem; }
+.scores .judge-row { width: 100%; }
+.judge-row { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
 
 @media (prefers-reduced-motion: reduce) {
   .btn:active:not(:disabled) { transform: none; }
@@ -850,7 +855,8 @@ function Lobby({ roomId, code, uid }) {
   const me = members.find((p) => p.uid === uid);
   const sel = selected && members.find((p) => p.uid === selected);
   const canInvite = room.allowInvite || isHost;
-  const canLeave = !isHost || members.length > 1;
+  const inLobby = room.status === 'lobby';
+  const canLeave = inLobby && (!isHost || members.length > 1);
 
   // ينفّذ عملية: يُغلق النوافذ أولاً ثم يعرض النتيجة في toast.
   const run = async (fn, okMessage) => {
@@ -925,14 +931,15 @@ function Lobby({ roomId, code, uid }) {
       ${members.map((p) => html`
         <${PlayerRow} key=${p.uid} player=${p} isMe=${p.uid === uid} isHost=${p.uid === room.hostUid}
           isJudge=${p.uid === room.judgeUid} online=${Boolean(presence[p.uid] && presence[p.uid].connected)}
-          canManage=${isHost} onManage=${() => { setManageError(''); setSelected(p.uid); }} />`)}
+          canManage=${isHost && inLobby} onManage=${() => { setManageError(''); setSelected(p.uid); }} />`)}
     </ul>
     ${teams.length > 0 && html`<${TeamsPanel} teams=${teams} members=${members} judgeUid=${room.judgeUid} />`}
+    <${MatchArea} roomId=${roomId} room=${room} members=${members} teams=${teams} uid=${uid} />
     <div class="actions">
       ${canInvite && html`<${Button} variant="secondary" block=${true} onClick=${copyInvite}>نسخ رابط الدعوة<//>`}
-      ${isHost && html`<${Button} variant="secondary" block=${true} onClick=${() => setDialog('teams')}>${teams.length ? 'إعادة إعداد الفرق' : 'إعداد الفرق'}<//>`}
-      ${isHost && teams.length > 0 && html`<${Button} variant="secondary" block=${true} disabled=${busy} onClick=${doRandom}>توزيع عشوائي<//>`}
-      ${isHost && teams.length > 0 && html`<${Button} variant="secondary" block=${true} disabled=${busy} onClick=${doClearTeams}>حذف الفرق<//>`}
+      ${isHost && inLobby && html`<${Button} variant="secondary" block=${true} onClick=${() => setDialog('teams')}>${teams.length ? 'إعادة إعداد الفرق' : 'إعداد الفرق'}<//>`}
+      ${isHost && inLobby && teams.length > 0 && html`<${Button} variant="secondary" block=${true} disabled=${busy} onClick=${doRandom}>توزيع عشوائي<//>`}
+      ${isHost && inLobby && teams.length > 0 && html`<${Button} variant="secondary" block=${true} disabled=${busy} onClick=${doClearTeams}>حذف الفرق<//>`}
       ${canLeave && html`<${Button} variant="danger" block=${true} onClick=${() => setDialog('leave')}>مغادرة الغرفة<//>`}
       ${isHost && html`<${Button} variant="danger" block=${true} onClick=${() => setDialog('close')}>إنهاء الغرفة<//>`}
     </div>
@@ -1150,6 +1157,120 @@ function TeamsPanel({ teams, members, judgeUid }) {
 }
 
 /* ===== SECTION: judge ===== */
+// المباراة = سجل أحداث للإضافة فقط. الحالة = reduce على الأحداث، ونسخة منها في وثيقة المباراة.
+const INITIAL_MATCH = { phase: 'playing', round: 1, roundOpen: true, scores: {} };
+
+// دالة نقية: تعيد الحالة الجديدة، أو null إن كان الإجراء غير مسموح الآن.
+function reduceMatch(state, { type, payload = {} }) {
+  const { phase, round, roundOpen, scores } = state;
+  if (phase === 'ended') return null;
+  if (type === 'end_match') return { ...state, phase: 'ended' };
+  if (phase === 'paused') return type === 'resume' ? { ...state, phase: 'playing' } : null;
+  const add = (n) => ({ ...state, scores: { ...scores, [payload.target]: (scores[payload.target] || 0) + n } });
+  if (type === 'pause') return { ...state, phase: 'paused' };
+  if (type === 'points') return payload.target && Number.isInteger(payload.points) ? add(payload.points) : null;
+  if (type === 'accept') return roundOpen && payload.target ? add(1) : null;
+  if (type === 'reject') return roundOpen && payload.target ? { ...state } : null;
+  if (type === 'end_round') return roundOpen ? { ...state, roundOpen: false } : null;
+  if (type === 'next') return roundOpen ? null : { ...state, round: round + 1, roundOpen: true };
+  return null;
+}
+
+async function startMatch(roomId) {
+  const { db, fs } = await connectFirebase();
+  const matchRef = fs.doc(fs.collection(db, 'rooms', roomId, 'matches'));
+  const batch = fs.writeBatch(db);
+  batch.set(matchRef, { gameId: null, seq: 0, state: INITIAL_MATCH, scores: {}, startedAt: fs.serverTimestamp(), endedAt: null });
+  batch.update(roomRef(fs, db, roomId), { status: 'playing', currentMatchId: matchRef.id });
+  await withTimeout(batch.commit());
+}
+
+async function sendEvent({ roomId, matchId, uid, actionId, type, payload = {} }) {
+  const { db, fs } = await connectFirebase();
+  const matchRef = fs.doc(db, 'rooms', roomId, 'matches', matchId);
+  const eventRef = fs.doc(db, 'rooms', roomId, 'matches', matchId, 'events', actionId);
+  await withTimeout(fs.runTransaction(db, async (tx) => {
+    const match = (await tx.get(matchRef)).data();
+    const state = reduceMatch(match.state, { type, payload });
+    if (!state) throw Object.assign(new Error('الإجراء غير متاح الآن'), { code: 'stale' });
+    const seq = match.seq + 1;
+    // معرّف الحدث = actionId: القواعد تمنع تعديل حدث موجود، فلا يُنفَّذ مرتين.
+    tx.set(eventRef, { seq, type, byUid: uid, payload, createdAt: fs.serverTimestamp() });
+    const patch = { seq, state, scores: state.scores };
+    if (type === 'end_match') {
+      patch.endedAt = fs.serverTimestamp();
+      tx.update(roomRef(fs, db, roomId), { status: 'lobby' });
+    }
+    tx.update(matchRef, patch);
+  }));
+}
+
+function MatchArea({ roomId, room, members, teams, uid }) {
+  const [match, setMatch] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [confirmEnd, setConfirmEnd] = useState(false);
+  const lock = useRef(false);
+  const matchId = room.currentMatchId;
+  const isJudge = room.judgeUid === uid;
+  const playing = room.status === 'playing';
+
+  useEffect(() => {
+    setMatch(null);
+    if (!matchId) return;
+    let active = true;
+    let unsub = () => {};
+    connectFirebase().then(({ db, fs }) => {
+      if (!active) return;
+      unsub = fs.onSnapshot(fs.doc(db, 'rooms', roomId, 'matches', matchId),
+        (snap) => setMatch(snap.data() || null), (e) => toast(firebaseErrorText(e), 'error'));
+    });
+    return () => { active = false; unsub(); };
+  }, [roomId, matchId]);
+
+  const run = async (fn) => {
+    if (lock.current) return;
+    lock.current = true;
+    setBusy(true);
+    try { await fn(); } catch (err) { toast(err.code === 'stale' ? err.message : firebaseErrorText(err), 'error'); }
+    lock.current = false;
+    setBusy(false);
+  };
+  const act = (type, payload) => run(() => sendEvent({ roomId, matchId, uid, actionId: crypto.randomUUID(), type, payload }));
+  const targets = teams.length ? teams.map((t) => ({ id: t.id, name: t.name }))
+    : members.filter((p) => p.uid !== room.judgeUid).map((p) => ({ id: p.uid, name: p.nickname }));
+  const btn = (label, onClick, off = false, variant = 'secondary') =>
+    html`<button type="button" class=${`btn btn-${variant} btn-sm`} disabled=${busy || off} onClick=${onClick}>${label}</button>`;
+
+  const state = match && match.state;
+  const paused = state && state.phase === 'paused';
+  return html`
+    ${state && html`
+      <section class="match">
+        <h2>${playing ? `الجولة ${state.round}` : 'نتيجة آخر مباراة'}</h2>
+        ${playing && html`<p class="muted" role="status">${paused ? 'المباراة متوقفة مؤقتاً' : state.roundOpen ? 'الجولة جارية' : 'انتهت الجولة'}</p>`}
+        <ul class="scores">
+          ${targets.map((t) => html`
+            <li key=${t.id}>
+              <span>${t.name}</span><strong>${state.scores[t.id] || 0}</strong>
+              ${playing && isJudge && html`<div class="judge-row">
+                ${btn('قبول', () => act('accept', { target: t.id }), paused || !state.roundOpen, 'primary')}
+                ${btn('رفض', () => act('reject', { target: t.id }), paused || !state.roundOpen)}
+                ${btn('+1', () => act('points', { target: t.id, points: 1 }), paused)}
+                ${btn('−1', () => act('points', { target: t.id, points: -1 }), paused)}
+              </div>`}
+            </li>`)}
+        </ul>
+        ${playing && isJudge && html`<div class="judge-row">
+          ${state.roundOpen ? btn('إنهاء الجولة', () => act('end_round'), paused) : btn('التالي', () => act('next'), paused, 'primary')}
+          ${paused ? btn('استئناف', () => act('resume'), false, 'primary') : btn('إيقاف مؤقت', () => act('pause'))}
+          ${btn('إنهاء المباراة', () => setConfirmEnd(true), false, 'danger')}
+        </div>`}
+      </section>`}
+    ${!playing && isJudge && html`<${Button} block=${true} disabled=${busy || targets.length === 0} onClick=${() => run(() => startMatch(roomId))}>بدء المباراة<//>`}
+    <${Modal} open=${confirmEnd && playing} title="إنهاء المباراة؟" onClose=${() => setConfirmEnd(false)}>
+      <${Button} variant="danger" block=${true} disabled=${busy} onClick=${() => { setConfirmEnd(false); act('end_match'); }}>نعم، أنهِ المباراة<//>
+    <//>`;
+}
 
 /* ===== SECTION: engine ===== */
 
