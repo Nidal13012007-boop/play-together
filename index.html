@@ -1161,7 +1161,39 @@ function TeamsPanel({ teams, members, judgeUid }) {
 const INITIAL_MATCH = { phase: 'playing', round: 1, roundOpen: true, scores: {} };
 
 // دالة نقية: تعيد الحالة الجديدة، أو null إن كان الإجراء غير مسموح الآن.
-function reduceMatch(state, { type, payload = {} }) {
+// يضيف للأساس: توقيت الجولة (بوقت الخادم التقديري payload.at) وحالة اللعبة.
+function reduceMatch(state, event) {
+  const next = baseReduce(state, event);
+  if (!next) return null;
+  const at = event.payload && event.payload.at;
+  if (at && event.type === 'pause') next.pausedAt = at;
+  if (at && event.type === 'resume' && state.pausedAt) Object.assign(next, { pausedAt: null, pausedMs: (state.pausedMs || 0) + at - state.pausedAt });
+  if (at && event.type === 'next') Object.assign(next, { roundStartedAt: at, pausedMs: 0 });
+  const game = GAMES.find((g) => g.id === state.gameId);
+  if (game) next.game = game.reduce(state.game, event);
+  return next;
+}
+function freshState({ gameId = null, mode = null, startedAt = null }) {
+  const game = GAMES.find((g) => g.id === gameId);
+  return { ...INITIAL_MATCH, gameId, mode, startedAt, roundStartedAt: startedAt, pausedMs: 0, pausedAt: null,
+    game: game ? game.initialState({ mode }) : {} };
+}
+let serverOffset = 0;
+const serverNow = () => Date.now() + serverOffset;
+
+function RoundTimer({ seconds, state, onExpire }) {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const id = setInterval(() => setTick((n) => n + 1), 500);
+    return () => clearInterval(id);
+  }, []);
+  const used = (state.pausedAt || serverNow()) - state.roundStartedAt - state.pausedMs;
+  const left = Math.max(0, Math.ceil(seconds - used / 1000));
+  useEffect(() => { if (!left) onExpire(); }, [left === 0]);
+  return html`<p role="timer">${left ? `الوقت المتبقي: ${left} ث` : 'انتهى الوقت'}</p>`;
+}
+
+function baseReduce(state, { type, payload = {} }) {
   const { phase, round, roundOpen, scores } = state;
   if (phase === 'ended') return null;
   if (type === 'end_match') return { ...state, phase: 'ended' };
@@ -1181,13 +1213,13 @@ function liveEvents(events) {
   const undone = new Set(events.filter((e) => e.type === 'undo').map((e) => e.payload.targetSeq));
   return events.filter((e) => e.type !== 'undo' && !undone.has(e.seq));
 }
-const replayMatch = (events) => liveEvents(events).reduce((s, e) => reduceMatch(s, e) || s, INITIAL_MATCH);
+const replayMatch = (events, base = {}) => liveEvents(events).reduce((s, e) => reduceMatch(s, e) || s, freshState(base));
 
-async function startMatch(roomId) {
+async function startMatch(roomId, gameId, mode) {
   const { db, fs } = await connectFirebase();
   const matchRef = fs.doc(fs.collection(db, 'rooms', roomId, 'matches'));
   const batch = fs.writeBatch(db);
-  batch.set(matchRef, { gameId: null, seq: 0, state: INITIAL_MATCH, scores: {}, startedAt: fs.serverTimestamp(), endedAt: null });
+  batch.set(matchRef, { gameId, seq: 0, state: freshState({ gameId, mode, startedAt: serverNow() }), scores: {}, startedAt: fs.serverTimestamp(), endedAt: null });
   batch.update(roomRef(fs, db, roomId), { status: 'playing', currentMatchId: matchRef.id });
   await withTimeout(batch.commit());
 }
@@ -1208,7 +1240,7 @@ async function sendEvent({ roomId, matchId, uid, actionId, type, payload = {} })
       const last = liveEvents(history).pop();
       if (last && history.length === match.seq) {
         payload = { targetSeq: last.seq };
-        state = replayMatch([...history, { type, payload }]);
+        state = replayMatch([...history, { type, payload }], match.state);
       }
     } else state = reduceMatch(match.state, { type, payload });
     if (!state) throw Object.assign(new Error('الإجراء غير متاح الآن'), { code: 'stale' });
@@ -1225,7 +1257,7 @@ async function sendEvent({ roomId, matchId, uid, actionId, type, payload = {} })
 }
 
 // إجابة واحدة لكل لاعب في الجولة، مخفية عن غيره حتى يُظهرها الحكم.
-function Answers({ roomId, matchId, uid, round, open, isJudge, members }) {
+function Answers({ roomId, matchId, uid, round, open, roundOpen, policy, isJudge, members }) {
   const [own, setOwn] = useState([]);
   const [shown, setShown] = useState([]);
   const [text, setText] = useState('');
@@ -1262,6 +1294,11 @@ function Answers({ roomId, matchId, uid, round, open, isJudge, members }) {
   const send = () => write((fs, db) => fs.setDoc(fs.doc(db, ...path, `${round}_${uid}`),
     { round, byUid: uid, answer: text.trim(), revealed: false, createdAt: fs.serverTimestamp() }));
   const reveal = (id) => write((fs, db) => fs.updateDoc(fs.doc(db, ...path, id), { revealed: true }));
+  // سياسة اللعبة تنفَّذ من جهاز الحكم (القواعد لا تسمح بالإظهار لغيره).
+  useEffect(() => {
+    if (!isJudge || !(policy === 'visible_to_all' || (policy === 'visible_after_round' && !roundOpen))) return;
+    own.filter((a) => !a.revealed).forEach((a) => reveal(a.id));
+  }, [own, roundOpen, policy, isJudge]);
   const name = (id) => (members.find((p) => p.uid === id) || { nickname: 'لاعب' }).nickname;
   const list = isJudge ? own : [...own, ...shown.filter((a) => a.byUid !== uid)];
 
@@ -1312,7 +1349,21 @@ function MatchArea({ roomId, room, members, teams, uid }) {
     lock.current = false;
     setBusy(false);
   };
-  const act = (type, payload) => run(() => sendEvent({ roomId, matchId, uid, actionId: crypto.randomUUID(), type, payload }));
+  const act = (type, payload) => run(() => sendEvent({ roomId, matchId, uid, actionId: crypto.randomUUID(), type, payload: { ...payload, at: serverNow() } }));
+  const [picked, setPicked] = useState('');
+  const [, setExpired] = useState(0); // إعادة رسم عند انتهاء الوقت
+  useEffect(() => {
+    let unsub = () => {};
+    connectFirebase().then(({ rtdb, rt }) => {
+      unsub = rt.onValue(rt.ref(rtdb, '.info/serverTimeOffset'), (snap) => { serverOffset = snap.val() || 0; });
+    });
+    return () => unsub();
+  }, []);
+  const dev = new URLSearchParams(location.search).has('dev');
+  const choices = GAMES.filter((g) => !g.hidden || dev);
+  const chosen = choices.find((g) => g.id === picked);
+  const blocked = chosen ? gameBlockReason(chosen, room, teams, members) : '';
+  const game = match && GAMES.find((g) => g.id === match.state.gameId);
   const targets = teams.length ? teams.map((t) => ({ id: t.id, name: t.name }))
     : members.filter((p) => p.uid !== room.judgeUid).map((p) => ({ id: p.uid, name: p.nickname }));
   const btn = (label, onClick, off = false, variant = 'secondary') =>
@@ -1325,10 +1376,15 @@ function MatchArea({ roomId, room, members, teams, uid }) {
       <section class="match">
         <h2>${playing ? `الجولة ${state.round}` : 'نتيجة آخر مباراة'}</h2>
         ${playing && html`<p class="muted" role="status">${paused ? 'المباراة متوقفة مؤقتاً' : state.roundOpen ? 'الجولة جارية' : 'انتهت الجولة'}</p>`}
+        ${playing && game && game.roundSeconds > 0 && state.roundStartedAt && html`<${RoundTimer} seconds=${game.roundSeconds} state=${state} onExpire=${() => setExpired((n) => n + 1)} />`}
+        ${playing && game && html`<${isJudge ? game.JudgeView : game.PlayerView} state=${state.game} round=${state.round} uid=${uid} />`}
+        ${playing && isJudge && game && html`<div class="judge-row">
+          ${(game.judgeActions || []).map((a) => btn(a.label, () => act('points', { target: '_game', points: 0, action: a.action }), paused))}
+        </div>`}
         <ul class="scores">
           ${targets.map((t) => html`
             <li key=${t.id}>
-              <span>${t.name}</span><strong>${state.scores[t.id] || 0}</strong>
+              <span>${t.name}</span><strong>${(state.scores[t.id] || 0) + ((game && game.scoring(state.game)[t.id]) || 0)}</strong>
               ${playing && isJudge && html`<div class="judge-row">
                 ${btn('قبول', () => act('accept', { target: t.id }), paused || !state.roundOpen, 'primary')}
                 ${btn('رفض', () => act('reject', { target: t.id }), paused || !state.roundOpen)}
@@ -1344,9 +1400,19 @@ function MatchArea({ roomId, room, members, teams, uid }) {
           ${btn('إنهاء المباراة', () => setConfirmEnd(true), false, 'danger')}
         </div>`}
         ${playing && html`<${Answers} roomId=${roomId} matchId=${matchId} uid=${uid} round=${state.round}
-          open=${state.roundOpen && !paused} isJudge=${isJudge} members=${members} />`}
+          open=${state.roundOpen && !paused && !(game && game.roundSeconds > 0 && serverNow() - state.roundStartedAt - state.pausedMs > game.roundSeconds * 1000)} roundOpen=${state.roundOpen}
+          policy=${game ? game.answerVisibility : 'hidden_until_judged'} isJudge=${isJudge} members=${members} />`}
       </section>`}
-    ${!playing && isJudge && html`<${Button} block=${true} disabled=${busy || targets.length === 0} onClick=${() => run(() => startMatch(roomId))}>بدء المباراة<//>`}
+    ${!playing && isJudge && html`
+      ${choices.length > 0 && html`<label class="field">اللعبة
+        <select class="input input-text" value=${picked} onChange=${(e) => setPicked(e.target.value)}>
+          <option value="">بلا لعبة</option>
+          ${choices.map((g) => html`<option key=${g.id} value=${g.id}>${g.name}</option>`)}
+        </select>
+      </label>`}
+      ${blocked && html`<p class="muted">${blocked}</p>`}
+      <${Button} block=${true} disabled=${busy || targets.length === 0 || Boolean(blocked)}
+        onClick=${() => run(() => startMatch(roomId, chosen ? chosen.id : null, room.mode || null))}>بدء المباراة<//>`}
     <${Modal} open=${confirmEnd && playing} title="إنهاء المباراة؟" onClose=${() => setConfirmEnd(false)}>
       <${Button} variant="danger" block=${true} disabled=${busy} onClick=${() => { setConfirmEnd(false); act('end_match'); }}>نعم، أنهِ المباراة<//>
     <//>`;
@@ -1369,6 +1435,33 @@ function registerGame(game) {
   else console.error('registerGame: لعبة غير صالحة', game && game.id);
   return Boolean(ok);
 }
+
+// يعيد سبب منع البدء، أو '' إن كان التشكيل مناسباً للعبة.
+function gameBlockReason(game, room, teams, members) {
+  const mode = game.modes.find((m) => m.id === (room.mode || 'free'));
+  if (!mode) return `اللعبة تدعم: ${game.modes.map((m) => m.label).join('، ')}`;
+  const sizes = teams.length
+    ? teams.map((t) => members.filter((p) => p.teamId === t.id && p.uid !== room.judgeUid).length)
+    : [members.filter((p) => p.uid !== room.judgeUid).length];
+  const { min, max } = mode.playersPerTeam;
+  return sizes.every((n) => n >= min && n <= max) ? '' : `عدد اللاعبين لكل فريق يجب أن يكون من ${min} إلى ${max}.`;
+}
+
+/* ===== GAME: dev-test ===== */
+// للاختبار فقط بلا محتوى. مخفية: يختارها الحكم بعد فتح الموقع بـ ?dev=1
+const devMode = (id, label, min, max) => ({ id, label, playersPerTeam: { min, max } });
+registerGame({
+  id: 'dev-test', name: 'اختبار المحرك', description: 'للتجربة فقط', icon: '🧪', hidden: true,
+  modes: [devMode('free', 'بلا فرق', 1, 20), devMode('duel', '1 ضد 1', 1, 1), devMode('teams', 'فريقان', 1, 20), devMode('multi', 'فرق متعددة', 1, 20)],
+  answerVisibility: 'visible_after_round',
+  roundSeconds: 30,
+  judgeActions: [{ label: 'زيادة العداد', action: 'bump' }],
+  initialState: () => ({ count: 0 }),
+  reduce: (state, event) => (event.payload && event.payload.action === 'bump' ? { count: state.count + 1 } : state),
+  PlayerView: ({ state }) => html`<p>عداد الاختبار: ${state.count}</p>`,
+  JudgeView: ({ state }) => html`<p>عداد الاختبار (الحكم): ${state.count}</p>`,
+  scoring: () => ({}),
+});
 
 /* ===== SECTION: chat ===== */
 
